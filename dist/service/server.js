@@ -175,7 +175,15 @@ async function handleInbound(acct, msg, signal) {
         signal
       );
       if (res.state === "running") continue;
-      answer = res.text || res.output || res.reply || res.error || "";
+      if (res.state === "completed") {
+        answer = typeof res.output?.content === "string"
+          ? res.output.content
+          : (typeof res.output === "string" ? res.output : (typeof res.text === "string" ? res.text : ""));
+      } else if (res.state === "interrupted") {
+        answer = "本轮任务已取消。";
+      } else {
+        answer = typeof res.error === "string" ? res.error : "本轮任务执行失败，请稍后重新发送请求。";
+      }
       break;
     }
 
