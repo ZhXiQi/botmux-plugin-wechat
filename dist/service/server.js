@@ -121,8 +121,6 @@ async function handleInbound(acct, msg, signal) {
   const st = loadAccountState(PRIVATE_HOME, acct.key);
   const dedupeKey = `${msg.senderId}:${msg.messageId}`;
   if (st.dedupeIds.includes(dedupeKey)) return;
-  st.dedupeIds.push(dedupeKey);
-  saveAccountState(PRIVATE_HOME, acct.key, st);
 
   let media;
   if (msg.media?.length) {
@@ -131,13 +129,14 @@ async function handleInbound(acct, msg, signal) {
   }
 
   const apiUrl = acct.apiUrl || dashboardApiUrl();
-  const sessionId = st.routes[msg.senderId];
+  const routeKey = `${acct.botId}:${msg.senderId}`;
+  let sessionId = st.routes[routeKey];
   const reqId = `wechat-${acct.key}-${msg.messageId}`;
   const idemKey = createHash("sha256").update(`${acct.accountId}:${msg.messageId}`).digest("hex");
 
-  const payload = {
+  const buildPayload = (sid) => ({
     source: { type: "webhook", connectorId: `wechat:${acct.accountId}`, requestId: reqId },
-    target: { kind: "turn", botId: acct.botId, ...(sessionId ? { sessionId } : {}) },
+    target: { kind: "turn", botId: acct.botId, ...(sid ? { sessionId: sid } : {}) },
     envelope: {
       format: "text",
       sourceName: media ? "个人微信私聊" : "个人微信文字对话",
@@ -151,56 +150,74 @@ async function handleInbound(acct, msg, signal) {
       msg.unsupportedItemTypes?.length ? "这条消息中还有网关无法识别的内容，请告知用户。" : "",
     ].filter(Boolean).join("\n\n"),
     presentation: { thinking: "hidden", topicMessage: null },
-    options: { asyncReturnSessionId: true, [sessionId ? "turnIdempotencyKey" : "idempotencyKey"]: idemKey },
-  };
+    options: { asyncReturnSessionId: true, [sid ? "turnIdempotencyKey" : "idempotencyKey"]: idemKey },
+  });
 
+  let trig;
   try {
-    const trig = await callBotmux(apiUrl, "/api/trigger", { method: "POST", body: JSON.stringify(payload) }, signal);
-    const sid = trig.target?.sessionId ?? trig.async?.sessionId;
-    const tid = trig.triggerId;
-    if (!sid || !tid) throw new Error("invalid_trigger_response");
-
-    const latest = loadAccountState(PRIVATE_HOME, acct.key);
-    latest.routes[msg.senderId] = sid;
-    saveAccountState(PRIVATE_HOME, acct.key, latest);
-
-    let answer = "";
-    const deadline = Date.now() + 10 * 60 * 1000;
-    while (!signal.aborted && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1500));
-      const res = await callBotmux(
-        apiUrl,
-        `/api/sessions/${encodeURIComponent(sid)}/trigger-result?triggerId=${encodeURIComponent(tid)}`,
-        {},
-        signal
-      );
-      if (res.state === "running") continue;
-      if (res.state === "completed") {
-        answer = typeof res.output?.content === "string"
-          ? res.output.content
-          : (typeof res.output === "string" ? res.output : (typeof res.text === "string" ? res.text : ""));
-      } else if (res.state === "interrupted") {
-        answer = "本轮任务已取消。";
-      } else {
-        answer = typeof res.error === "string" ? res.error : "本轮任务执行失败，请稍后重新发送请求。";
-      }
-      break;
-    }
-
-    for (const chunk of splitText(answer || "本轮已完成，没有文字输出。")) {
-      await sendText({
-        baseUrl: acct.baseUrl || DEFAULT_ILINK_BASE_URL,
-        token: acct.token,
-        to: msg.senderId,
-        text: chunk,
-        contextToken: msg.contextToken,
-        signal,
-      });
-    }
-    log("replied", { account: acct.accountId, sender: msg.senderId, attachments: media?.attachments.length || 0 });
+    trig = await callBotmux(apiUrl, "/api/trigger", { method: "POST", body: JSON.stringify(buildPayload(sessionId)) }, signal);
   } catch (err) {
-    log("dispatch_error", { account: acct.accountId, sender: msg.senderId, error: String(err?.message || err) });
+    if (sessionId && String(err?.message || err).includes("session_not_found")) {
+      const latest = loadAccountState(PRIVATE_HOME, acct.key);
+      delete latest.routes[routeKey];
+      saveAccountState(PRIVATE_HOME, acct.key, latest);
+      sessionId = undefined;
+      trig = await callBotmux(apiUrl, "/api/trigger", { method: "POST", body: JSON.stringify(buildPayload(undefined)) }, signal);
+    } else {
+      throw err;
+    }
   }
+
+  const sid = trig.target?.sessionId ?? trig.async?.sessionId;
+  const tid = trig.triggerId;
+  if (!sid || !tid) throw new Error("invalid_trigger_response");
+
+  // Commit dedupeKey and route only AFTER trigger admission succeeds
+  const latest = loadAccountState(PRIVATE_HOME, acct.key);
+  if (!latest.dedupeIds.includes(dedupeKey)) latest.dedupeIds.push(dedupeKey);
+  latest.routes[routeKey] = sid;
+  saveAccountState(PRIVATE_HOME, acct.key, latest);
+
+  let answer = "";
+  let finished = false;
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (!signal.aborted && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const res = await callBotmux(
+      apiUrl,
+      `/api/sessions/${encodeURIComponent(sid)}/trigger-result?triggerId=${encodeURIComponent(tid)}`,
+      {},
+      signal
+    );
+    if (res.state === "running") continue;
+    finished = true;
+    if (res.state === "completed") {
+      answer = typeof res.output?.content === "string"
+        ? res.output.content
+        : (typeof res.output === "string" ? res.output : (typeof res.text === "string" ? res.text : ""));
+    } else if (res.state === "interrupted") {
+      answer = "本轮任务已取消。";
+    } else {
+      answer = typeof res.error === "string" ? res.error : "本轮任务执行失败，请稍后重新发送请求。";
+    }
+    break;
+  }
+
+  if (!finished && !signal.aborted) {
+    answer = "本轮任务仍在后台运行（已超过 10 分钟等待上限），请在 Botmux 控制台查看完整进度与结果。";
+  }
+
+  for (const chunk of splitText(answer || "本轮已完成，没有文字输出。")) {
+    await sendText({
+      baseUrl: acct.baseUrl || DEFAULT_ILINK_BASE_URL,
+      token: acct.token,
+      to: msg.senderId,
+      text: chunk,
+      contextToken: msg.contextToken,
+      signal,
+    });
+  }
+  log("replied", { account: acct.accountId, sender: msg.senderId, attachments: media?.attachments.length || 0 });
 }
 
 async function runAccountLoop(acct, signal) {
@@ -215,20 +232,24 @@ async function runAccountLoop(acct, signal) {
         timeoutMs: 35000,
         signal,
       });
-      const latest = loadAccountState(PRIVATE_HOME, acct.key);
-      if (typeof resp.get_updates_buf === "string") latest.cursor = resp.get_updates_buf;
-      latest.lastPollAt = Date.now();
-      latest.lastError = null;
-      saveAccountState(PRIVATE_HOME, acct.key, latest);
-
+      const batchTasks = [];
       for (const raw of resp.msgs ?? []) {
         const msg = normalizeWechatMessage(raw);
         if (!msg) continue;
         if (msg.toUserId && msg.toUserId !== acct.accountId) continue;
         const freshAcct = loadAccount(PRIVATE_HOME, acct.key);
         if (!freshAcct || !freshAcct.enabled) continue;
-        enqueueChat(`${acct.key}:${msg.senderId}`, () => handleInbound(freshAcct, msg, signal));
+        batchTasks.push(enqueueChat(`${acct.key}:${msg.senderId}`, () => handleInbound(freshAcct, msg, signal)));
       }
+      if (batchTasks.length) {
+        await Promise.all(batchTasks);
+      }
+
+      const latest = loadAccountState(PRIVATE_HOME, acct.key);
+      if (typeof resp.get_updates_buf === "string") latest.cursor = resp.get_updates_buf;
+      latest.lastPollAt = Date.now();
+      latest.lastError = null;
+      saveAccountState(PRIVATE_HOME, acct.key, latest);
     } catch (err) {
       if (signal.aborted) break;
       const msg = String(err?.message || err);

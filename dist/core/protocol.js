@@ -126,7 +126,14 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf, timeoutMs = 35
       signal,
       body: { get_updates_buf: getUpdatesBuf || "", base_info: {} },
     });
-    return parseLosslessJson(text);
+    const parsed = parseLosslessJson(text);
+    if (typeof parsed.ret === "number" && parsed.ret !== 0) {
+      throw new Error(`ilink_getupdates_ret_${parsed.ret}`);
+    }
+    if (typeof parsed.errcode === "number" && parsed.errcode !== 0) {
+      throw new Error(`ilink_getupdates_err_${parsed.errcode}`);
+    }
+    return parsed;
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") {
       return { ret: 0, msgs: [], get_updates_buf: getUpdatesBuf || "" };
@@ -137,7 +144,7 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf, timeoutMs = 35
 
 export async function sendText({ baseUrl, token, to, text, contextToken, timeoutMs = 15000, signal }) {
   const clientId = `botmux-wechat-${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
-  await postJson({
+  const respText = await postJson({
     baseUrl,
     endpoint: "ilink/bot/sendmessage",
     token,
@@ -156,6 +163,16 @@ export async function sendText({ baseUrl, token, to, text, contextToken, timeout
       base_info: {},
     },
   });
+  if (respText && respText.trim()) {
+    let parsed;
+    try { parsed = JSON.parse(respText); } catch {}
+    if (parsed && typeof parsed.ret === "number" && parsed.ret !== 0) {
+      throw new Error(`ilink_send_ret_${parsed.ret}`);
+    }
+    if (parsed && typeof parsed.errcode === "number" && parsed.errcode !== 0) {
+      throw new Error(`ilink_send_err_${parsed.errcode}`);
+    }
+  }
 }
 
 export async function getBotQrcode(baseUrl = DEFAULT_ILINK_BASE_URL, botType = "3") {

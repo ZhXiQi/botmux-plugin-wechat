@@ -69,6 +69,7 @@ export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_
   if (!Array.isArray(mediaList) || !mediaList.length) return { attachments: [], failed: 0 };
   secureDir(destDir);
   const attachments = [];
+  const usedNames = new Set();
   let failed = 0;
   for (let i = 0; i < Math.min(mediaList.length, MAX_ITEMS); i++) {
     const item = mediaList[i];
@@ -103,6 +104,12 @@ export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_
         fileName = safeFileName(item.fileName, `file-${i + 1}`);
         if (!extname(fileName)) fileName += ".bin";
       }
+      if (usedNames.has(fileName)) {
+        const ext = extname(fileName);
+        const stem = ext ? fileName.slice(0, -ext.length) : fileName;
+        fileName = `${stem}-${i + 1}${ext}`;
+      }
+      usedNames.add(fileName);
       const outPath = join(destDir, fileName);
       writePrivateBytes(outPath, data);
       attachments.push({ type: item.type, path: outPath, ...(mimeType ? { mimeType } : {}), ...(item.thumbnail ? { thumbnail: true } : {}) });
