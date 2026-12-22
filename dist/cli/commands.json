@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "name": "wechat:status",
+      "description": "查看所有已绑定微信账号、在线状态、Bot 绑定与最近轮询情况"
+    },
+    {
+      "name": "wechat:login",
+      "description": "扫码新增一个微信账号绑定：wechat:login [--bot <cli_xxx>] [--allow-from id1,id2]"
+    },
+    {
+      "name": "wechat:verify",
+      "description": "输入手机微信显示的 6 位数字配对码：wechat:verify <code>"
+    },
+    {
+      "name": "wechat:configure",
+      "description": "修改指定微信账号配置：wechat:configure --account <accountId|key> [--bot <cli_xxx>] [--allow-from id1,id2] [--enable|--disable]"
+    },
+    {
+      "name": "wechat:logout",
+      "description": "退出并移除指定微信账号：wechat:logout --account <accountId|key>"
+    }
+  ]
+}

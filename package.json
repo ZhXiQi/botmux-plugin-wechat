@@ -1,0 +1,24 @@
+{
+  "name": "@zhangxianqing/botmux-plugin-wechat",
+  "version": "0.1.0",
+  "description": "Multi-account WeChat iLink Botmux plugin with multimodal media download and AES decryption.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "wechat",
+    "displayName": "WeChat (Multi-Account)",
+    "description": "Multi-account personal WeChat iLink bridge with multimodal image/voice/file/video support.",
+    "service": {
+      "mode": "auto"
+    }
+  },
+  "keywords": [
+    "botmux-plugin",
+    "wechat",
+    "ilink"
+  ]
+}
