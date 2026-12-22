@@ -1,5 +1,5 @@
 {
-  "name": "@zhangxianqing/botmux-plugin-wechat",
+  "name": "@zhxiqi/botmux-plugin-wechat",
   "version": "0.1.0",
   "description": "Multi-account WeChat iLink Botmux plugin with multimodal media download and AES decryption.",
   "type": "module",
@@ -20,5 +20,15 @@
     "botmux-plugin",
     "wechat",
     "ilink"
+  ],
+  "homepage": "https://github.com/ZhXiQi/botmux-plugin-wechat#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZhXiQi/botmux-plugin-wechat.git"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
   ]
 }
