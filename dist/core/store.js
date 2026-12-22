@@ -62,8 +62,12 @@ export function readSecret(path) {
 
 export function dashboardApiUrl() {
   try {
-    const port = Number(readSecret(join(homedir(), ".botmux", ".dashboard-port")));
-    if (Number.isInteger(port) && port > 0 && port <= 65535) return `http://127.0.0.1:${port}`;
+    const p = join(homedir(), ".botmux", ".dashboard-port");
+    const st = lstatSync(p);
+    if (st.isFile() && !st.isSymbolicLink() && st.size <= 32) {
+      const port = Number(readFileSync(p, "utf8").trim());
+      if (Number.isInteger(port) && port > 0 && port <= 65535) return `http://127.0.0.1:${port}`;
+    }
   } catch {}
   return "http://127.0.0.1:7891";
 }

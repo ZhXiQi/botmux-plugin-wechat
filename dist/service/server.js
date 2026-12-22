@@ -266,7 +266,8 @@ function reconcileRunners() {
 async function startQrLogin({ botId = "", allowFrom = [], baseUrl = DEFAULT_ILINK_BASE_URL }) {
   const qr = await getBotQrcode(baseUrl, "3");
   if (!qr.qrcode || !qr.qrcode_img_content) throw new Error("qr_fetch_failed");
-  const qrDataUrl = renderQrSvgDataUrl(qr.qrcode_img_content);
+  let qrDataUrl = null;
+  try { qrDataUrl = renderQrSvgDataUrl(qr.qrcode_img_content); } catch {}
   const loginState = {
     qrcode: qr.qrcode,
     qrUrl: qr.qrcode_img_content,

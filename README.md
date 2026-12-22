@@ -28,3 +28,9 @@ botmux wechat:verify <code>
 botmux wechat:configure --account <accountId|key> [--bot <cli_xxx>] [--allow-from id1,id2] [--enable|--disable]
 botmux wechat:logout --account <accountId|key>
 ```
+
+## Security & Trust Boundary
+
+- **WeChat Account Risk**: Uses the iLink protocol (`ilinkai.weixin.qq.com`). Automated or high-frequency messaging may still trigger WeChat risk controls; using a dedicated secondary WeChat account is recommended.
+- **`allowFrom` Trust Boundary**: By default (`allowFrom: []`), only the scanned `ownerUserId` can trigger the bound Botmux Agent. Any `@im.wechat` ID added to `allowFrom` can invoke the Agent with its configured workspace permissions—only add trusted users.
+- **Comparison with `weixin-bridge`**: Unlike `weixin-bridge` (single-account, text-only), `botmux-plugin-wechat` supports multiple concurrent WeChat accounts and multimodal inbound media (CDN download + AES-128-ECB decryption for images, voice, files, and videos).

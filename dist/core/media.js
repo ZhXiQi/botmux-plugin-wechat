@@ -54,7 +54,9 @@ function decodeAesKey(item) {
 function downloadUrl(cdn, cdnBase) {
   if (cdn.full_url) {
     const u = new URL(cdn.full_url);
-    if (u.protocol === "https:") return u.toString();
+    if (u.protocol === "https:" && (u.hostname === "novac2c.cdn.weixin.qq.com" || u.hostname.endsWith(".weixin.qq.com") || u.hostname.endsWith(".qpic.cn"))) {
+      return u.toString();
+    }
   }
   if (cdn.encrypt_query_param) {
     const base = cdnBase.endsWith("/") ? cdnBase.slice(0, -1) : cdnBase;
