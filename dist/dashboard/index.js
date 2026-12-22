@@ -1,12 +1,55 @@
-export default function WechatDashboard({ React, settings, onSave, bots = [] }) {
+export default function WechatDashboard({ api }) {
+  const React = api.react;
   const h = React.createElement;
-  const [newBotId, setNewBotId] = React.useState(bots[0]?.appId || bots[0]?.larkAppId || "");
-  const [verifyCode, setVerifyCode] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
+  const { useState, useEffect } = React;
+
+  const [settings, setSettings] = useState(null);
+  const [bots, setBots] = useState([]);
+  const [newBotId, setNewBotId] = useState("");
+  const [verifyCode, setVerifyCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const refresh = async () => {
+    try {
+      const res = await api.getSettings();
+      setSettings(res);
+      setError(res?.error || "");
+    } catch (e) {
+      setError(String(e?.message || e));
+    }
+  };
+
+  useEffect(() => {
+    refresh();
+    if (typeof api.listBots === "function") {
+      api.listBots().then((list) => {
+        const arr = Array.isArray(list) ? list : (list?.bots || []);
+        setBots(arr);
+        if (arr.length && !newBotId) {
+          setNewBotId(arr[0]?.appId || arr[0]?.larkAppId || "");
+        }
+      }).catch(() => {});
+    }
+  }, []);
 
   const run = async (action, payload = {}) => {
     setBusy(true);
-    try { await onSave({ action, payload }); } finally { setBusy(false); }
+    setError("");
+    try {
+      const res = await api.saveSettings({ action, payload });
+      if (res && res.ok === false) {
+        setError(res.error || "操作失败");
+      } else if (res) {
+        setSettings(res);
+      } else {
+        await refresh();
+      }
+    } catch (e) {
+      setError(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const accounts = settings?.accounts || [];
@@ -16,18 +59,30 @@ export default function WechatDashboard({ React, settings, onSave, bots = [] }) 
     h("h2", null, "WeChat 多账号多模态网关"),
     h("p", { style: { color: "#666" } },
       settings?.serviceRunning ? "服务运行中（支持多账号同时在线、图片/语音/文件 AES 解密）" : "服务未运行，请先启动 wechat 插件服务"),
+    error ? h("div", { style: { color: "#c00", marginBottom: "10px", fontSize: "13px" } }, `错误: ${error}`) : null,
 
     h("div", { style: { border: "1px solid #ddd", borderRadius: "8px", padding: "12px", marginBottom: "16px" } },
       h("h3", { style: { marginTop: 0 } }, "添加新微信账号"),
       h("div", { style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
-        h("input", {
-          placeholder: "绑定 Bot ID (cli_xxx)",
+        bots.length ? h("select", {
           value: newBotId,
           onChange: (e) => setNewBotId(e.target.value),
-          style: { padding: "6px 8px", width: "240px" }
+          style: { padding: "6px 8px" }
+        },
+          h("option", { value: "" }, "-- 选择目标 Bot --"),
+          bots.map((b) => {
+            const id = b.appId || b.larkAppId || "";
+            return h("option", { key: id, value: id }, b.name ? `${b.name} (${id})` : id);
+          })
+        ) : null,
+        h("input", {
+          placeholder: "或手动输入 Bot ID (cli_xxx)",
+          value: newBotId,
+          onChange: (e) => setNewBotId(e.target.value),
+          style: { padding: "6px 8px", width: "220px" }
         }),
         h("button", { disabled: busy, onClick: () => run("login", { botId: newBotId }) }, "生成微信登录二维码"),
-        h("button", { disabled: busy, onClick: () => run("status") }, "刷新状态")
+        h("button", { disabled: busy, onClick: refresh }, "刷新状态")
       ),
       login && login.qrDataUrl ? h("div", { style: { marginTop: "12px" } },
         h("div", null, `扫码状态: ${login.status}${login.accountId ? " (" + login.accountId + ")" : ""}`),
