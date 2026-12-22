@@ -10,6 +10,8 @@ export default function WechatDashboard({ api }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  const botIdOf = (b) => b?.id || b?.appId || b?.larkAppId || "";
+
   const refresh = async () => {
     try {
       const res = await api.getSettings();
@@ -26,12 +28,19 @@ export default function WechatDashboard({ api }) {
       api.listBots().then((list) => {
         const arr = Array.isArray(list) ? list : (list?.bots || []);
         setBots(arr);
-        if (arr.length && !newBotId) {
-          setNewBotId(arr[0]?.appId || arr[0]?.larkAppId || "");
+        if (arr.length) {
+          setNewBotId((prev) => prev || botIdOf(arr[0]));
         }
       }).catch(() => {});
     }
   }, []);
+
+  const loginStatus = settings?.login?.status;
+  useEffect(() => {
+    if (!["wait", "scaned", "need_verifycode"].includes(loginStatus)) return;
+    const t = setInterval(refresh, 2000);
+    return () => clearInterval(t);
+  }, [loginStatus]);
 
   const run = async (action, payload = {}) => {
     setBusy(true);
@@ -71,7 +80,7 @@ export default function WechatDashboard({ api }) {
         },
           h("option", { value: "" }, "-- 选择目标 Bot --"),
           bots.map((b) => {
-            const id = b.appId || b.larkAppId || "";
+            const id = botIdOf(b);
             return h("option", { key: id, value: id }, b.name ? `${b.name} (${id})` : id);
           })
         ) : null,
