@@ -142,8 +142,8 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf, timeoutMs = 35
   }
 }
 
-export async function sendText({ baseUrl, token, to, text, contextToken, timeoutMs = 15000, signal }) {
-  const clientId = `botmux-wechat-${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
+export async function sendText({ baseUrl, token, to, text, contextToken, clientId: customClientId, timeoutMs = 15000, signal }) {
+  const clientId = customClientId || `botmux-wechat-${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
   const respText = await postJson({
     baseUrl,
     endpoint: "ilink/bot/sendmessage",

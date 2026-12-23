@@ -122,13 +122,18 @@ export function deleteAccount(home, accountIdOrKey) {
 }
 
 export function loadAccountState(home, key) {
-  return readPrivate(join(home, "accounts", key, "state.json"), {
+  const st = readPrivate(join(home, "accounts", key, "state.json"), {
     cursor: "",
     routes: {},
     dedupeIds: [],
+    pending: [],
     lastPollAt: null,
     lastError: null,
   });
+  if (!Array.isArray(st.pending)) st.pending = [];
+  if (!Array.isArray(st.dedupeIds)) st.dedupeIds = [];
+  if (!st.routes || typeof st.routes !== "object") st.routes = {};
+  return st;
 }
 
 export function saveAccountState(home, key, state) {

@@ -100,6 +100,28 @@ function isAllowed(acct, senderId) {
   return Array.isArray(acct.allowFrom) && acct.allowFrom.includes(senderId);
 }
 
+function isSessionExpiredError(err) {
+  const msg = String(err?.message || err);
+  return msg.includes("ret_-14") || msg.includes("err_-14");
+}
+
+function pauseAccountOnExpired(acctKey, reason) {
+  const acct = loadAccount(PRIVATE_HOME, acctKey);
+  if (acct && acct.enabled) {
+    acct.enabled = false;
+    saveAccount(PRIVATE_HOME, acct);
+  }
+  const st = loadAccountState(PRIVATE_HOME, acctKey);
+  st.lastError = reason;
+  saveAccountState(PRIVATE_HOME, acctKey, st);
+  const runner = runners.get(acctKey);
+  if (runner) {
+    runners.delete(acctKey);
+    runner.ac.abort();
+  }
+  log("account_paused", { accountKey: acctKey, reason });
+}
+
 const runners = new Map();
 const chatQueues = new Map();
 let activeLogin = null;
@@ -113,25 +135,151 @@ function enqueueChat(key, fn) {
   return next;
 }
 
-async function handleInbound(acct, msg, signal) {
+function updatePendingJob(acctKey, jobId, mutator) {
+  const st = loadAccountState(PRIVATE_HOME, acctKey);
+  const idx = st.pending.findIndex((j) => j.id === jobId);
+  if (idx === -1) return null;
+  mutator(st.pending[idx], st);
+  saveAccountState(PRIVATE_HOME, acctKey, st);
+  return st.pending[idx];
+}
+
+function completePendingJob(acctKey, jobId) {
+  const st = loadAccountState(PRIVATE_HOME, acctKey);
+  st.pending = st.pending.filter((j) => j.id !== jobId);
+  if (!st.dedupeIds.includes(jobId)) st.dedupeIds.push(jobId);
+  st.lastError = null;
+  saveAccountState(PRIVATE_HOME, acctKey, st);
+}
+
+async function processPendingJob(acctKey, jobId, signal) {
+  let acct = loadAccount(PRIVATE_HOME, acctKey);
+  if (!acct || !acct.enabled) return;
+
+  let st = loadAccountState(PRIVATE_HOME, acctKey);
+  let job = st.pending.find((j) => j.id === jobId);
+  if (!job) return;
+
+  const apiUrl = acct.apiUrl || dashboardApiUrl();
+
+  if (job.status === "running") {
+    let answer = "";
+    let finished = false;
+    const deadline = Math.max(Date.now() + 1000, (job.createdAt || Date.now()) + 10 * 60 * 1000);
+    while (!signal.aborted && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (signal.aborted) return;
+      const res = await callBotmux(
+        apiUrl,
+        `/api/sessions/${encodeURIComponent(job.sessionId)}/trigger-result?triggerId=${encodeURIComponent(job.triggerId)}`,
+        {},
+        signal
+      );
+      if (res.state === "running") continue;
+      finished = true;
+      if (res.state === "completed") {
+        answer = typeof res.output?.content === "string"
+          ? res.output.content
+          : (typeof res.output === "string" ? res.output : (typeof res.text === "string" ? res.text : ""));
+      } else if (res.state === "interrupted") {
+        answer = "本轮任务已取消。";
+      } else {
+        answer = typeof res.error === "string" ? res.error : "本轮任务执行失败，请稍后重新发送请求。";
+      }
+      break;
+    }
+
+    if (!finished) {
+      if (signal.aborted) return;
+      answer = "本轮任务仍在后台运行（已超过 10 分钟等待上限），请在 Botmux 控制台查看完整进度与结果。";
+    }
+
+    const msgHash = createHash("sha256").update(job.id).digest("hex").slice(0, 16);
+    const chunks = splitText(answer || "本轮已完成，没有文字输出。").map((text, idx) => ({
+      text,
+      clientId: `wechat-${acctKey}-${msgHash}-${idx}`,
+      sent: false,
+    }));
+    job = updatePendingJob(acctKey, jobId, (j) => {
+      j.status = "sending";
+      j.chunks = chunks;
+    });
+    if (!job) return;
+  }
+
+  if (job.status === "sending") {
+    for (let idx = 0; idx < (job.chunks || []).length; idx++) {
+      if (signal.aborted) return;
+      const chunk = job.chunks[idx];
+      if (chunk.sent) continue;
+
+      let sentOk = false;
+      let lastSendErr = null;
+      for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+        acct = loadAccount(PRIVATE_HOME, acctKey);
+        if (!acct || !acct.enabled) return;
+        try {
+          await sendText({
+            baseUrl: acct.baseUrl || DEFAULT_ILINK_BASE_URL,
+            token: acct.token,
+            to: job.senderId,
+            text: chunk.text,
+            contextToken: job.contextToken,
+            clientId: chunk.clientId,
+            signal,
+          });
+          sentOk = true;
+          break;
+        } catch (err) {
+          lastSendErr = err;
+          if (isSessionExpiredError(err)) {
+            pauseAccountOnExpired(acctKey, String(err?.message || err));
+            return;
+          }
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+        }
+      }
+
+      if (!sentOk) {
+        const errMsg = String(lastSendErr?.message || lastSendErr || "send_failed");
+        const stErr = loadAccountState(PRIVATE_HOME, acctKey);
+        stErr.lastError = errMsg;
+        saveAccountState(PRIVATE_HOME, acctKey, stErr);
+        throw lastSendErr || new Error(errMsg);
+      }
+
+      job = updatePendingJob(acctKey, jobId, (j) => {
+        if (j.chunks[idx]) j.chunks[idx].sent = true;
+      });
+      if (!job) return;
+    }
+
+    completePendingJob(acctKey, jobId);
+    log("replied", { account: acct?.accountId, sender: job.senderId, chunks: (job.chunks || []).length });
+  }
+}
+
+async function handleInbound(acctKey, msg, signal) {
+  const acct = loadAccount(PRIVATE_HOME, acctKey);
+  if (!acct || !acct.enabled) return;
   if (!isAllowed(acct, msg.senderId)) {
     log("message_denied", { account: acct.accountId, sender: msg.senderId });
     return;
   }
-  const st = loadAccountState(PRIVATE_HOME, acct.key);
+  const st = loadAccountState(PRIVATE_HOME, acctKey);
   const dedupeKey = `${msg.senderId}:${msg.messageId}`;
-  if (st.dedupeIds.includes(dedupeKey)) return;
+  if (st.dedupeIds.includes(dedupeKey) || st.pending.some((j) => j.id === dedupeKey)) return;
 
   let media;
   if (msg.media?.length) {
-    const dest = join(PRIVATE_HOME, "media", acct.key, msg.messageId.replace(/[^a-zA-Z0-9._-]/g, "_"));
+    const dest = join(PRIVATE_HOME, "media", acctKey, msg.messageId.replace(/[^a-zA-Z0-9._-]/g, "_"));
     media = await saveWechatMedia(msg.media, dest);
   }
 
   const apiUrl = acct.apiUrl || dashboardApiUrl();
   const routeKey = `${acct.botId}:${msg.senderId}`;
   let sessionId = st.routes[routeKey];
-  const reqId = `wechat-${acct.key}-${msg.messageId}`;
+  const reqId = `wechat-${acctKey}-${msg.messageId}`;
   const idemKey = createHash("sha256").update(`${acct.accountId}:${msg.messageId}`).digest("hex");
 
   const buildPayload = (sid) => ({
@@ -158,9 +306,9 @@ async function handleInbound(acct, msg, signal) {
     trig = await callBotmux(apiUrl, "/api/trigger", { method: "POST", body: JSON.stringify(buildPayload(sessionId)) }, signal);
   } catch (err) {
     if (sessionId && String(err?.message || err).includes("session_not_found")) {
-      const latest = loadAccountState(PRIVATE_HOME, acct.key);
+      const latest = loadAccountState(PRIVATE_HOME, acctKey);
       delete latest.routes[routeKey];
-      saveAccountState(PRIVATE_HOME, acct.key, latest);
+      saveAccountState(PRIVATE_HOME, acctKey, latest);
       sessionId = undefined;
       trig = await callBotmux(apiUrl, "/api/trigger", { method: "POST", body: JSON.stringify(buildPayload(undefined)) }, signal);
     } else {
@@ -172,113 +320,117 @@ async function handleInbound(acct, msg, signal) {
   const tid = trig.triggerId;
   if (!sid || !tid) throw new Error("invalid_trigger_response");
 
-  // Commit dedupeKey and route only AFTER trigger admission succeeds
-  const latest = loadAccountState(PRIVATE_HOME, acct.key);
-  if (!latest.dedupeIds.includes(dedupeKey)) latest.dedupeIds.push(dedupeKey);
+  // Persist pending job immediately after trigger admission (before polling/sending)
+  const latest = loadAccountState(PRIVATE_HOME, acctKey);
   latest.routes[routeKey] = sid;
-  saveAccountState(PRIVATE_HOME, acct.key, latest);
-
-  let answer = "";
-  let finished = false;
-  const deadline = Date.now() + 10 * 60 * 1000;
-  while (!signal.aborted && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const res = await callBotmux(
-      apiUrl,
-      `/api/sessions/${encodeURIComponent(sid)}/trigger-result?triggerId=${encodeURIComponent(tid)}`,
-      {},
-      signal
-    );
-    if (res.state === "running") continue;
-    finished = true;
-    if (res.state === "completed") {
-      answer = typeof res.output?.content === "string"
-        ? res.output.content
-        : (typeof res.output === "string" ? res.output : (typeof res.text === "string" ? res.text : ""));
-    } else if (res.state === "interrupted") {
-      answer = "本轮任务已取消。";
-    } else {
-      answer = typeof res.error === "string" ? res.error : "本轮任务执行失败，请稍后重新发送请求。";
-    }
-    break;
-  }
-
-  if (!finished && !signal.aborted) {
-    answer = "本轮任务仍在后台运行（已超过 10 分钟等待上限），请在 Botmux 控制台查看完整进度与结果。";
-  }
-
-  for (const chunk of splitText(answer || "本轮已完成，没有文字输出。")) {
-    await sendText({
-      baseUrl: acct.baseUrl || DEFAULT_ILINK_BASE_URL,
-      token: acct.token,
-      to: msg.senderId,
-      text: chunk,
-      contextToken: msg.contextToken,
-      signal,
+  if (!latest.pending.some((j) => j.id === dedupeKey) && !latest.dedupeIds.includes(dedupeKey)) {
+    latest.pending.push({
+      id: dedupeKey,
+      senderId: msg.senderId,
+      messageId: msg.messageId,
+      contextToken: msg.contextToken || "",
+      botId: acct.botId,
+      routeKey,
+      sessionId: sid,
+      triggerId: tid,
+      status: "running",
+      chunks: [],
+      createdAt: Date.now(),
     });
   }
-  log("replied", { account: acct.accountId, sender: msg.senderId, attachments: media?.attachments.length || 0 });
+  saveAccountState(PRIVATE_HOME, acctKey, latest);
+
+  await processPendingJob(acctKey, dedupeKey, signal);
 }
 
-async function runAccountLoop(acct, signal) {
-  log("account_loop_started", { account: acct.accountId, botId: acct.botId });
+async function resumePendingJobs(acctKey, signal) {
+  const st = loadAccountState(PRIVATE_HOME, acctKey);
+  if (!st.pending.length) return;
+  const tasks = st.pending.map((j) =>
+    enqueueChat(`${acctKey}:${j.senderId}`, () => processPendingJob(acctKey, j.id, signal))
+  );
+  await Promise.all(tasks);
+}
+
+async function runAccountLoop(acctKey, signal) {
+  const initial = loadAccount(PRIVATE_HOME, acctKey);
+  if (!initial) return;
+  log("account_loop_started", { account: initial.accountId, botId: initial.botId });
+
   while (!signal.aborted) {
+    const curAcct = loadAccount(PRIVATE_HOME, acctKey);
+    if (!curAcct || !curAcct.enabled || !curAcct.token || !curAcct.botId) break;
+
     try {
-      const st = loadAccountState(PRIVATE_HOME, acct.key);
+      await resumePendingJobs(acctKey, signal);
+      if (signal.aborted) break;
+
+      const freshAcct = loadAccount(PRIVATE_HOME, acctKey);
+      if (!freshAcct || !freshAcct.enabled) break;
+
+      const st = loadAccountState(PRIVATE_HOME, acctKey);
       const resp = await getUpdates({
-        baseUrl: acct.baseUrl || DEFAULT_ILINK_BASE_URL,
-        token: acct.token,
+        baseUrl: freshAcct.baseUrl || DEFAULT_ILINK_BASE_URL,
+        token: freshAcct.token,
         getUpdatesBuf: st.cursor || "",
         timeoutMs: 35000,
         signal,
       });
+
       const batchTasks = [];
       for (const raw of resp.msgs ?? []) {
         const msg = normalizeWechatMessage(raw);
         if (!msg) continue;
-        if (msg.toUserId && msg.toUserId !== acct.accountId) continue;
-        const freshAcct = loadAccount(PRIVATE_HOME, acct.key);
-        if (!freshAcct || !freshAcct.enabled) continue;
-        batchTasks.push(enqueueChat(`${acct.key}:${msg.senderId}`, () => handleInbound(freshAcct, msg, signal)));
+        if (msg.toUserId && msg.toUserId !== freshAcct.accountId) continue;
+        batchTasks.push(enqueueChat(`${acctKey}:${msg.senderId}`, () => handleInbound(acctKey, msg, signal)));
       }
       if (batchTasks.length) {
         await Promise.all(batchTasks);
       }
 
-      const latest = loadAccountState(PRIVATE_HOME, acct.key);
+      const latest = loadAccountState(PRIVATE_HOME, acctKey);
       if (typeof resp.get_updates_buf === "string") latest.cursor = resp.get_updates_buf;
       latest.lastPollAt = Date.now();
       latest.lastError = null;
-      saveAccountState(PRIVATE_HOME, acct.key, latest);
+      saveAccountState(PRIVATE_HOME, acctKey, latest);
     } catch (err) {
       if (signal.aborted) break;
-      const msg = String(err?.message || err);
-      const st = loadAccountState(PRIVATE_HOME, acct.key);
-      st.lastError = msg;
-      saveAccountState(PRIVATE_HOME, acct.key, st);
-      log("poll_error", { account: acct.accountId, error: msg });
+      const errMsg = String(err?.message || err);
+      if (isSessionExpiredError(err)) {
+        pauseAccountOnExpired(acctKey, errMsg);
+        break;
+      }
+      const st = loadAccountState(PRIVATE_HOME, acctKey);
+      st.lastError = errMsg;
+      saveAccountState(PRIVATE_HOME, acctKey, st);
+      log("poll_error", { account: curAcct.accountId, error: errMsg });
       await new Promise((r) => setTimeout(r, 3000));
     }
   }
-  log("account_loop_stopped", { account: acct.accountId });
+  log("account_loop_stopped", { accountKey: acctKey });
 }
 
 function reconcileRunners() {
   const accounts = listAccounts(PRIVATE_HOME);
-  const desired = new Set();
+  const desired = new Map();
   for (const acct of accounts) {
     if (acct.enabled && acct.token && acct.botId) {
-      desired.add(acct.key);
+      desired.set(acct.key, acct);
+      const existing = runners.get(acct.key);
+      if (existing && (existing.token !== acct.token || existing.loggedInAt !== acct.loggedInAt || existing.botId !== acct.botId)) {
+        existing.ac.abort();
+        runners.delete(acct.key);
+      }
       if (!runners.has(acct.key)) {
         const ac = new AbortController();
-        runners.set(acct.key, ac);
-        runAccountLoop(acct, ac.signal).catch(() => {});
+        runners.set(acct.key, { ac, token: acct.token, loggedInAt: acct.loggedInAt, botId: acct.botId });
+        runAccountLoop(acct.key, ac.signal).catch(() => {});
       }
     }
   }
-  for (const [key, ac] of runners.entries()) {
+  for (const [key, entry] of runners.entries()) {
     if (!desired.has(key)) {
-      ac.abort();
+      entry.ac.abort();
       runners.delete(key);
     }
   }
@@ -380,6 +532,7 @@ function redactedStatus() {
       loggedInAt: a.loggedInAt,
       lastPollAt: st.lastPollAt,
       lastError: st.lastError,
+      pendingCount: (st.pending || []).length,
     };
   });
   return {
@@ -433,7 +586,7 @@ export function createServer() {
         const acct = loadAccount(PRIVATE_HOME, body.account);
         if (!acct) return sendJson(res, 404, { error: "account_not_found" });
         if (runners.has(acct.key)) {
-          runners.get(acct.key).abort();
+          runners.get(acct.key).ac.abort();
           runners.delete(acct.key);
         }
         deleteAccount(PRIVATE_HOME, acct.key);
@@ -451,7 +604,7 @@ const isMain = Boolean(process.argv[1]) && realpathSync(process.argv[1]) === rea
 if (isMain) {
   const server = createServer();
   const stop = () => {
-    for (const ac of runners.values()) ac.abort();
+    for (const entry of runners.values()) entry.ac.abort();
     runners.clear();
     server.close(() => process.exit(0));
   };

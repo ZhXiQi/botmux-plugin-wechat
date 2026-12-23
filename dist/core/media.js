@@ -107,7 +107,13 @@ export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_
       if (usedNames.has(fileName)) {
         const ext = extname(fileName);
         const stem = ext ? fileName.slice(0, -ext.length) : fileName;
-        fileName = `${stem}-${i + 1}${ext}`;
+        let suffix = 2;
+        let candidate = `${stem}-${suffix}${ext}`;
+        while (usedNames.has(candidate)) {
+          suffix += 1;
+          candidate = `${stem}-${suffix}${ext}`;
+        }
+        fileName = candidate;
       }
       usedNames.add(fileName);
       const outPath = join(destDir, fileName);
