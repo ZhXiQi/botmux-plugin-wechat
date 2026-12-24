@@ -1,0 +1,90 @@
+name: Publish WeChat v0.1.4
+
+on:
+  push:
+    branches: [release/v0.1.4-publish]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'ZhXiQi/botmux-plugin-wechat' && github.ref == 'refs/heads/release/v0.1.4-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: v0.1.4
+      RELEASE_COMMIT: e2c2236fb8bc0a42fa265b59f8c1b784e590ceac
+      RELEASE_ASSET: zhxiqi-botmux-plugin-wechat-0.1.4.tgz
+      GH_REPO: ZhXiQi/botmux-plugin-wechat
+    steps:
+      - name: Pack the verified tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/tag-source"
+          output_dir="$RUNNER_TEMP/release"
+          mkdir -p "$source_dir" "$output_dir"
+          git -C "$source_dir" init --quiet
+          git -C "$source_dir" fetch --no-tags --depth=1 \
+            https://github.com/ZhXiQi/botmux-plugin-wechat.git "refs/tags/$RELEASE_TAG"
+          test "$(git -C "$source_dir" rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_COMMIT"
+          git -C "$source_dir" archive "$RELEASE_COMMIT" | tar -x -C "$source_dir"
+          cd "$source_dir"
+          npm pack --offline --ignore-scripts --json --pack-destination "$output_dir" > "$output_dir/pack.json"
+          python3 - "$output_dir" <<'PY'
+          import base64, hashlib, json, os, sys, tarfile
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          item, = json.loads((out / "pack.json").read_text())
+          name = os.environ["RELEASE_ASSET"]
+          assert (item["name"], item["version"], item["filename"]) == ("@zhxiqi/botmux-plugin-wechat", "0.1.4", name)
+          assert json.loads(Path("dist/package.json").read_text())["version"] == item["version"]
+          archive = out / name
+          sri = "sha512-" + base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          assert sri == item["integrity"]
+          expected = {"README.md", "LICENSE", "package.json"} | {
+              str(path) for path in Path("dist").rglob("*") if path.is_file()
+          }
+          with tarfile.open(archive, "r:gz") as tgz:
+              entries = tgz.getmembers()
+              assert len(entries) == len(expected) == 14
+              assert {entry.name for entry in entries} == {"package/" + path for path in expected}
+              for entry in entries:
+                  assert entry.isfile()
+                  assert tgz.extractfile(entry).read() == Path(entry.name.removeprefix("package/")).read_bytes()
+          (out / (name + ".sha512")).write_text(sri + "\n")
+          PY
+      - name: Verify uploaded assets and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+        run: |
+          set -euo pipefail
+          output_dir="$RUNNER_TEMP/release"
+          readback_dir="$RUNNER_TEMP/release-readback"
+          mkdir -p "$readback_dir"
+          cat > "$output_dir/notes.md" <<'NOTES'
+          ## What's changed
+
+          - Preserve the original Core request or receipt when admission is uncertain or a result takes too long. Jobs that need attention can be held without blocking the contact's later messages, and recovery cannot overwrite a newer session route.
+          - Recover safely from storage errors during cutover, rollback preparation, and inbound batch writes. Status distinguishes live polling from a saved cutover marker.
+          - Record successful send acknowledgments across credential renewal, bind pairing codes to their specific QR challenge, and leave a running service's control credentials intact if another process fails to bind.
+          - Avoid rewriting the journal on unchanged empty polls. Bound request and response sizes and report attachments with invalid encryption keys as unreadable.
+
+          **Upgrading from v0.1.3:** Already cut-over accounts do not need to run cutover again. For upgrades from v0.1.2 or downgrades to it, follow the [migration and rollback instructions](https://github.com/ZhXiQi/botmux-plugin-wechat/blob/v0.1.4/README.md#upgrading-from-or-rolling-back-to-v012).
+
+          **Validation:** 60 mock-backed regression tests passed on Node.js 22 and Bun 1.4.4. Real-device QR, WeChat-side send deduplication, and the full live CDN matrix were not tested.
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$GH_REPO" --verify-tag \
+            --draft --title "$RELEASE_TAG" --notes-file "$output_dir/notes.md" \
+            "$output_dir/$RELEASE_ASSET" "$output_dir/$RELEASE_ASSET.sha512"
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir "$readback_dir" \
+            --pattern "$RELEASE_ASSET" --pattern "$RELEASE_ASSET.sha512"
+          cmp "$output_dir/$RELEASE_ASSET" "$readback_dir/$RELEASE_ASSET"
+          cmp "$output_dir/$RELEASE_ASSET.sha512" "$readback_dir/$RELEASE_ASSET.sha512"
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets
