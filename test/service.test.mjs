@@ -290,10 +290,10 @@ async function fixture(t, allowFrom = [friend], { legacy = false, accountExists 
     assert.equal(res.status, expectedStatus, JSON.stringify(data));
     return data;
   };
-  f.configure = async (patch) => {
+  f.configure = async (patch, expectedStatus = 200) => {
     const { accounts } = await f.control("status");
     const { configRevision } = accounts.find((a) => a.key === f.saved.key);
-    return f.control("configure", { account: f.saved.key, expectedRevision: configRevision, ...patch });
+    return f.control("configure", { account: f.saved.key, expectedRevision: configRevision, ...patch }, expectedStatus);
   };
   f.enable = (enabled) => f.configure({ enabled });
   return f;
@@ -700,6 +700,78 @@ async function failDirectorySync(f, times, action, path = join(f.privateHome, "a
     fs.fsyncSync = original;
   }
 }
+
+async function failDisableAfterRename(f) {
+  assert.equal(await failDirectorySync(f, 1, async () => {
+    const response = await f.configure({ enabled: false }, 500);
+    assert.equal(response.error, "injected directory fsync EIO");
+  }), 1);
+  assert.equal(readPrivate(join(f.privateHome, "accounts", f.saved.key, "account.json")).enabled, false);
+}
+
+test("reenabling after a post-rename disable error resumes polling and drains the saved queue", {
+  ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,
+}, async (t) => {
+  const f = await fixture(t);
+  const poll = { captured: deferred(), release: deferred() };
+  const send = { captured: deferred(), release: deferred() };
+  f.pollSnapshot = poll;
+  f.sendSnapshot = send;
+  const st = f.state();
+  st.cursor = "saved-cursor";
+  st.pending = ["in-flight", "queued"].map((name, i) => ({
+    id: `${owner}:${i + 1}`, senderId: owner, status: "sending",
+    chunks: [{ clientId: name, text: name, sent: false }],
+  }));
+  saveAccountState(f.privateHome, f.saved.key, st);
+  f.batch("saved-cursor", "saved-cursor"); // No inbound work to wake delivery after enable.
+
+  await f.start();
+  try {
+    await Promise.all([poll.captured.promise, send.captured.promise]);
+    await failDisableAfterRename(f);
+  } finally {
+    // Let the old poll and the in-flight send settle while still disabled.
+    // Settling the send also wakes the old scheduler so it observes the pause.
+    poll.release.resolve();
+    send.release.resolve();
+  }
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the in-flight acknowledgment during pause");
+  assert.deepEqual(f.state().pending.map((job) => job.id), [`${owner}:2`]);
+  assert.deepEqual(f.sends.map((m) => m.client_id), ["in-flight"]);
+  assert.equal(f.polls.length, 1);
+
+  const { accounts: [resumed] } = await f.enable(true);
+  assert.equal(resumed.receiving, true);
+  await until(() => f.polls.length > 1, "polling to resume");
+  assert.equal(f.polls[1].cursor, "saved-cursor");
+  await until(() => f.state().pending.length === 0, "the saved reply to drain without new inbound work");
+  assert.deepEqual(f.sends.map((m) => m.client_id), ["in-flight", "queued"]);
+  assert.deepEqual(f.triggers, []);
+});
+
+test("a post-rename disable error fences the old poll before an immediate reenable", {
+  ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,
+}, async (t) => {
+  const f = await fixture(t);
+  const snapshot = { captured: deferred(), release: deferred() };
+  f.pollSnapshot = snapshot;
+  f.batch("", "old-cursor", message(1, "old response"));
+  await f.start();
+  try {
+    await snapshot.captured.promise;
+    await failDisableAfterRename(f);
+    f.batch("", "new-cursor", message(2, "current response"));
+    await f.enable(true);
+    await until(() => f.state().cursor === "new-cursor", "the new poll before the old response settles");
+  } finally {
+    snapshot.release.resolve();
+  }
+  await until(() => f.state().dedupeIds.includes(`${owner}:2`), "only the current message to complete");
+  assert.equal(f.state().cursor, "new-cursor");
+  assert.deepEqual(f.triggers.map(({ payload }) => payload.envelope.rawText), ["current response"]);
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["current response"]);
+});
 
 test("cutover recovers from a single post-rename sync error without restarting an active poller", {
   ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,

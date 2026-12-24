@@ -733,6 +733,9 @@ async function runDeliveryLoop(acctKey, runner) {
       if (err.name !== "AbortError") throw err;
     }
   }
+  // Delivery can exit normally if the visible config pauses or rebinds the
+  // account. Retire this runner, but never stop a replacement.
+  if (runners.get(acctKey) === runner) stopRunner(acctKey);
 }
 
 async function runAccountLoop(acctKey, runner) {
@@ -1264,7 +1267,19 @@ export function createServer() {
           acct.enabled = body.enabled;
           acct.pausedByExpiry = false;
         }
-        saveAccount(PRIVATE_HOME, acct);
+        try {
+          saveAccount(PRIVATE_HOME, acct);
+        } catch (err) {
+          // A failed directory sync can leave a pause or rebind visible. Fence
+          // the old workers before a retry can reuse them, but keep the error.
+          const runner = runners.get(acct.key);
+          if (runner) {
+            let current;
+            try { current = activeAccount(acct.key, runner.ac.signal); } catch {}
+            if (!current) stopRunner(acct.key);
+          }
+          throw err;
+        }
         reconcileRunners();
         // Re-evaluate queued authorizations if the allowlist changed.
         runners.get(acct.key)?.wake();
