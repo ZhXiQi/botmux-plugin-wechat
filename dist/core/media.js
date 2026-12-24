@@ -6,6 +6,7 @@ const DEFAULT_CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c";
 const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
 const MAX_ITEMS = 10;
 const DOWNLOAD_TIMEOUT_MS = 30000;
+const MAX_REDIRECTS = 3;
 
 const AUDIO_FORMATS = {
   1: { extension: ".pcm", mimeType: "audio/pcm" },
@@ -51,35 +52,77 @@ function decodeAesKey(item) {
   return null;
 }
 
+function allowedCdnUrl(raw, base) {
+  try {
+    const u = new URL(raw, base);
+    if (u.protocol === "https:" && !u.port && !u.username && !u.password
+      && (u.hostname.endsWith(".weixin.qq.com") || u.hostname.endsWith(".qpic.cn"))) return u;
+  } catch {}
+  return null;
+}
+
 function downloadUrl(cdn, cdnBase) {
-  if (cdn.full_url) {
-    const u = new URL(cdn.full_url);
-    if (u.protocol === "https:" && (u.hostname === "novac2c.cdn.weixin.qq.com" || u.hostname.endsWith(".weixin.qq.com") || u.hostname.endsWith(".qpic.cn"))) {
-      return u.toString();
-    }
-  }
+  const full = cdn.full_url && allowedCdnUrl(cdn.full_url);
+  if (full) return full;
   if (cdn.encrypt_query_param) {
     const base = cdnBase.endsWith("/") ? cdnBase.slice(0, -1) : cdnBase;
-    return `${base}/download?encrypted_query_param=${encodeURIComponent(cdn.encrypt_query_param)}`;
+    return allowedCdnUrl(`${base}/download?encrypted_query_param=${encodeURIComponent(cdn.encrypt_query_param)}`);
   }
   return null;
 }
 
-export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_BASE) {
+async function fetchMediaBytes(url, signal) {
+  for (let hops = 0; hops <= MAX_REDIRECTS; hops++) {
+    const res = await fetch(url, { signal, redirect: "manual" });
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      await res.body?.cancel();
+      const location = res.headers.get("location");
+      const target = location && allowedCdnUrl(location, url);
+      if (!target || hops === MAX_REDIRECTS) throw new Error("invalid_media_redirect");
+      url = target;
+      continue;
+    }
+    if (!res.ok || Number(res.headers.get("content-length")) > MAX_MEDIA_BYTES) {
+      await res.body?.cancel();
+      throw new Error("media_download_rejected");
+    }
+    if (!res.body) throw new Error("empty_media");
+    const reader = res.body.getReader();
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    try {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) { done = true; break; }
+        size += next.value.byteLength;
+        if (size > MAX_MEDIA_BYTES) throw new Error("media_too_large");
+        chunks.push(next.value);
+      }
+    } finally {
+      if (!done) await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, size);
+  }
+}
+
+export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_BASE, signal) {
   if (!Array.isArray(mediaList) || !mediaList.length) return { attachments: [], failed: 0 };
+  signal?.throwIfAborted();
   secureDir(destDir);
   const attachments = [];
   const usedNames = new Set();
-  let failed = 0;
+  let failed = Math.max(0, mediaList.length - MAX_ITEMS);
   for (let i = 0; i < Math.min(mediaList.length, MAX_ITEMS); i++) {
     const item = mediaList[i];
     try {
       const url = downloadUrl(item.cdn, cdnBase);
       if (!url) { failed++; continue; }
-      const res = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-      if (!res.ok) { failed++; continue; }
-      const encrypted = Buffer.from(await res.arrayBuffer());
-      if (!encrypted.length || encrypted.length > MAX_MEDIA_BYTES) { failed++; continue; }
+      const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+      const encrypted = await fetchMediaBytes(url, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      signal?.throwIfAborted();
+      if (!encrypted.length) { failed++; continue; }
       const key = decodeAesKey(item);
       let data = encrypted;
       if (key) {
@@ -120,6 +163,7 @@ export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_
       writePrivateBytes(outPath, data);
       attachments.push({ type: item.type, path: outPath, ...(mimeType ? { mimeType } : {}), ...(item.thumbnail ? { thumbnail: true } : {}) });
     } catch {
+      signal?.throwIfAborted();
       failed++;
     }
   }

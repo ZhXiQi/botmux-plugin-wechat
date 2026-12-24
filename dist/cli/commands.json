@@ -7,19 +7,31 @@
     },
     {
       "name": "wechat:login",
-      "description": "扫码新增一个微信账号绑定：wechat:login [--bot <cli_xxx>] [--allow-from id1,id2]"
+      "description": "扫码新增账号或续登：wechat:login [--account <accountId|key>] [--bot <cli_xxx>] [--allow-from id1,id2]"
     },
     {
       "name": "wechat:verify",
-      "description": "输入手机微信显示的 6 位数字配对码：wechat:verify <code>"
+      "description": "输入手机微信显示的数字配对码：wechat:verify <code>"
     },
     {
       "name": "wechat:configure",
       "description": "修改指定微信账号配置：wechat:configure --account <accountId|key> [--bot <cli_xxx>] [--allow-from id1,id2] [--enable|--disable]"
     },
     {
+      "name": "wechat:cutover",
+      "description": "核对旧版后开启新版收件：wechat:cutover --account <accountId|key> --reviewed [--handled sender:message,...]"
+    },
+    {
+      "name": "wechat:rollback",
+      "description": "检查并冻结收件以便回滚：wechat:rollback <prepare|cancel>"
+    },
+    {
+      "name": "wechat:queue",
+      "description": "管理待处理或挂起的任务：wechat:queue <list|hold|retry|discard> --account <accountId|key> [--job <id>] [--confirm]"
+    },
+    {
       "name": "wechat:logout",
-      "description": "退出并移除指定微信账号：wechat:logout --account <accountId|key>"
+      "description": "退出并清除本地账号、附件：wechat:logout --account <accountId|key> [--discard-pending]"
     }
   ]
 }

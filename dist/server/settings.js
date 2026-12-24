@@ -38,11 +38,13 @@ export async function saveSettings(api, value) {
   try {
     const home = privateHome(api?.config?.path);
     if (!value || typeof value !== "object") throw new Error("invalid_settings");
-    if (["login", "verify", "configure", "logout"].includes(value.action)) {
-      await control(home, value.action, value.payload || {});
-    } else {
-      throw new Error("unknown_action");
-    }
+    const { action, payload = {} } = value;
+    if (!["login", "verify", "configure", "logout"].includes(action)) throw new Error("unknown_action");
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("invalid_settings_payload");
+    // Forward the editor's revision and explicit logout consent as-is. Do not
+    // substitute a fresh revision for an older draft or retry logout forcibly.
+    const result = await control(home, action, payload);
+    if (action === "configure" || action === "logout") return { serviceRunning: true, ...result };
     return { ok: true, ...(await getSettings(api)) };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };

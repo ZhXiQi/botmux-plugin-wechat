@@ -10,8 +10,14 @@ const ITEM_VOICE = 3;
 const ITEM_FILE = 4;
 const ITEM_VIDEO = 5;
 
+export class InvalidWechatMessage extends Error {}
+
 function parseLosslessJson(rawText) {
-  return JSON.parse(rawText.replace(/"(message_id|msg_id|svr_id)"\s*:\s*(-?\d+)/g, "\"$1\":\"$2\""));
+  return JSON.parse(rawText, (key, value, context) => {
+    if (typeof value === "number" && ["message_id", "msg_id", "svr_id"].includes(key)
+      && /^-?\d+$/.test(context?.source ?? "")) return context.source;
+    return value;
+  });
 }
 
 function randomWechatUin() {
@@ -56,13 +62,18 @@ function mediaFromItem(item) {
 }
 
 export function normalizeWechatMessage(raw) {
-  if (!raw || raw.message_type !== MESSAGE_TYPE_USER) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new InvalidWechatMessage("invalid_message_shape");
+  if (raw.message_type !== MESSAGE_TYPE_USER) return undefined;
   if (raw.group_id) return undefined;
   if (raw.message_state !== undefined && raw.message_state !== MESSAGE_STATE_FINISH) return undefined;
   const senderId = typeof raw.from_user_id === "string" ? raw.from_user_id : "";
-  if (!senderId) return undefined;
-  const messageId = raw.message_id !== undefined ? String(raw.message_id) : "";
-  if (!messageId) return undefined;
+  if (!senderId) throw new InvalidWechatMessage("invalid_sender_id");
+  const messageId = typeof raw.message_id === "string" || Number.isSafeInteger(raw.message_id)
+    ? String(raw.message_id) : "";
+  if (!messageId) throw new InvalidWechatMessage("invalid_message_id");
+  if (raw.item_list != null && !Array.isArray(raw.item_list)) {
+    throw new InvalidWechatMessage("invalid_item_list");
+  }
 
   const texts = [];
   const media = [];
@@ -103,12 +114,13 @@ async function postJson({ baseUrl, endpoint, token, body, timeoutMs, signal }) {
   try {
     const res = await fetch(url, {
       method: "POST",
+      redirect: "error",
       headers: ilinkHeaders(token),
       body: JSON.stringify(body),
       signal: controller.signal,
     });
     const text = await res.text();
-    if (!res.ok) throw new Error(`ilink_http_${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(`ilink_http_${res.status}`), { status: res.status });
     return text;
   } finally {
     clearTimeout(timer);
@@ -126,12 +138,19 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf, timeoutMs = 35
       signal,
       body: { get_updates_buf: getUpdatesBuf || "", base_info: {} },
     });
-    const parsed = parseLosslessJson(text);
+    let parsed;
+    try { parsed = parseLosslessJson(text); } catch { throw new Error("ilink_invalid_updates"); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("ilink_invalid_updates");
     if (typeof parsed.ret === "number" && parsed.ret !== 0) {
       throw new Error(`ilink_getupdates_ret_${parsed.ret}`);
     }
     if (typeof parsed.errcode === "number" && parsed.errcode !== 0) {
       throw new Error(`ilink_getupdates_err_${parsed.errcode}`);
+    }
+    if (["ret", "errcode"].some((key) => parsed[key] !== undefined && !Number.isSafeInteger(parsed[key]))
+      || (parsed.msgs != null && !Array.isArray(parsed.msgs))
+      || (parsed.get_updates_buf !== undefined && typeof parsed.get_updates_buf !== "string")) {
+      throw new Error("ilink_invalid_updates");
     }
     return parsed;
   } catch (err) {
@@ -163,33 +182,60 @@ export async function sendText({ baseUrl, token, to, text, contextToken, clientI
       base_info: {},
     },
   });
-  if (respText && respText.trim()) {
-    let parsed;
-    try { parsed = JSON.parse(respText); } catch {}
-    if (parsed && typeof parsed.ret === "number" && parsed.ret !== 0) {
-      throw new Error(`ilink_send_ret_${parsed.ret}`);
-    }
-    if (parsed && typeof parsed.errcode === "number" && parsed.errcode !== 0) {
-      throw new Error(`ilink_send_err_${parsed.errcode}`);
-    }
-  }
+  const unconfirmed = () => new Error("ilink_send_unconfirmed");
+  let parsed;
+  try { parsed = JSON.parse(respText); } catch { throw unconfirmed(); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw unconfirmed();
+  // HTTP 2xx says the transport responded, not that iLink accepted the chunk.
+  const { ret, errcode } = parsed;
+  if (ret === -14) throw new Error("ilink_send_ret_-14");
+  if (errcode === -14) throw new Error("ilink_send_err_-14");
+  if ((ret === undefined && errcode === undefined)
+    || (ret !== undefined && !Number.isSafeInteger(ret))
+    || (errcode !== undefined && !Number.isSafeInteger(errcode))) throw unconfirmed();
+  if (ret) throw Object.assign(new Error(`ilink_send_ret_${ret}`), { deliveryRejected: true });
+  if (errcode) throw Object.assign(new Error(`ilink_send_err_${errcode}`), { deliveryRejected: true });
 }
 
-export async function getBotQrcode(baseUrl = DEFAULT_ILINK_BASE_URL, botType = "3") {
+export function ilinkBaseUrl(raw, { allowLoopback = false } = {}) {
+  let url;
+  try { url = new URL(raw); } catch { throw new Error("ilink_invalid_base_url"); }
+  const wechat = url.protocol === "https:" && !url.port && url.hostname.endsWith(".weixin.qq.com");
+  const local = allowLoopback && url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname);
+  if ((!wechat && !local) || url.username || url.password || url.search || url.hash) throw new Error("ilink_invalid_base_url");
+  return url.href;
+}
+
+export function qrRedirectBase(host) {
+  if (typeof host !== "string" || !/^[a-z0-9.-]+$/i.test(host)) {
+    throw new Error("qr_invalid_redirect");
+  }
+  try { return ilinkBaseUrl(`https://${host}`); }
+  catch { throw new Error("qr_invalid_redirect"); }
+}
+
+export async function getBotQrcode(baseUrl = DEFAULT_ILINK_BASE_URL, botType = "3", signal) {
   const text = await postJson({
     baseUrl,
     endpoint: `ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(botType)}`,
     token: "",
     timeoutMs: 15000,
+    signal,
     body: { local_token_list: [] },
   });
   return JSON.parse(text);
 }
 
-export async function getQrcodeStatus(baseUrl = DEFAULT_ILINK_BASE_URL, qrcode, verifyCode) {
+export async function getQrcodeStatus(baseUrl = DEFAULT_ILINK_BASE_URL, qrcode, verifyCode, signal) {
   const suffix = verifyCode ? `&verify_code=${encodeURIComponent(verifyCode)}` : "";
   const url = new URL(`ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}${suffix}`, baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
-  const res = await fetch(url, { method: "GET", headers: ilinkHeaders(""), signal: AbortSignal.timeout(10000) });
+  const timeout = AbortSignal.timeout(35000);
+  const res = await fetch(url, {
+    method: "GET",
+    headers: ilinkHeaders(""),
+    redirect: "error",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
   if (!res.ok) throw new Error(`ilink_qr_status_http_${res.status}`);
   return await res.json();
 }

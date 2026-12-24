@@ -1,0 +1,1140 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import cli from "../dist/cli/index.js";
+import { getSettings, saveSettings } from "../dist/server/settings.js";
+import {
+  INBOX_VERSION, accountKey, accountMediaDir, initializeAccountInbox, loadAccountState,
+  readPrivate, saveAccount, saveAccountState, writePrivate, writePrivateBytes,
+} from "../dist/core/store.js";
+
+const owner = "owner@im.wechat";
+const friend = "friend@im.wechat";
+const accountId = "test-bot";
+const botId = "bot-test";
+const cdnOrigin = "https://novac2c.cdn.weixin.qq.com";
+const qrRelay = "https://relay.weixin.qq.com";
+const testOptions = { timeout: 15000 };
+const dist = fileURLToPath(new URL("../dist/", import.meta.url));
+
+function message(id, text, sender = owner) {
+  return {
+    message_type: 1,
+    message_state: 2,
+    message_id: id,
+    from_user_id: sender,
+    to_user_id: accountId,
+    context_token: `context:${sender}:${id}`,
+    item_list: [{ type: 1, text_item: { text } }],
+  };
+}
+
+function withFile(msg, query) {
+  msg.item_list.push({ type: 4, file_item: { file_name: "item.txt", media: { encrypt_query_param: query } } });
+  return msg;
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+async function until(predicate, description) {
+  const deadline = Date.now() + 7000;
+  while (Date.now() < deadline) {
+    const value = await predicate();
+    if (value) return value;
+    await delay(20);
+  }
+  assert.fail(`Timed out waiting for ${description}`);
+}
+
+function json(res, status, payload) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(payload));
+}
+
+async function listen(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function close(server) {
+  if (!server?.listening) return;
+  const closed = once(server, "close");
+  server.close();
+  server.closeAllConnections();
+  await closed;
+}
+
+async function fixture(t, allowFrom = [friend], { legacy = false, accountExists = true } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "botmux-wechat-test-"));
+  const privateHome = join(root, "private");
+  const { HOME, BOTMUX_PLUGIN_HOME, PORT } = process.env;
+  const nativeFetch = globalThis.fetch;
+  const batches = new Map();
+  const waiters = new Map();
+  const admissions = new Map();
+  let plugin;
+  let pluginUrl;
+  let child;
+  let generation = 0;
+  let backend;
+  const f = {
+    privateHome, allowFrom, polls: [], triggers: [], resultRequests: [], sends: [], downloads: [],
+    settingsApi: { config: { path: join(root, "config.json") } },
+    // Hook an individual request or response without making any external call.
+    holdTrigger: () => false,
+    admissionReply: () => null,
+    resultStatus: 200,
+    resultReply: () => null,
+    result: (turn) => ({ state: "completed", output: { content: turn.payload.envelope.rawText } }),
+    sendResult: () => 200,
+    mediaResult: () => Buffer.from("mock attachment"),
+    confirmation: {},
+    qrCodes: 0,
+    qrPolls: [],
+    qrReply: () => null,
+    pollSnapshot: null,
+    sendSnapshot: null,
+    failPoll: null,
+  };
+  t.after(async () => {
+    await f.stopProcess();
+    f.pollSnapshot?.release.resolve();
+    f.sendSnapshot?.release.resolve();
+    await close(plugin);
+    await close(backend);
+    globalThis.fetch = nativeFetch;
+    for (const [key, value] of Object.entries({ HOME, BOTMUX_PLUGIN_HOME, PORT })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.HOME = root;
+  process.env.BOTMUX_PLUGIN_HOME = root;
+  process.env.PORT = "0";
+  backend = createHttpServer(async (req, res) => {
+    try {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const payload = raw && JSON.parse(raw);
+      const url = new URL(req.url, "http://127.0.0.1");
+      if (url.pathname === "/ilink/bot/getupdates") {
+        const cursor = payload.get_updates_buf;
+        f.polls.push({ cursor, token: req.headers.authorization });
+        const error = f.failPoll?.(cursor);
+        if (error) return json(res, 200, error);
+        if (batches.has(cursor)) return updateResponse(res, batches.get(cursor));
+        const wait = (waiters.get(cursor) || new Set()).add(res);
+        waiters.set(cursor, wait);
+        res.on("close", () => {
+          wait.delete(res);
+          if (!wait.size) waiters.delete(cursor);
+        });
+        return;
+      }
+      if (url.pathname === "/ilink/bot/sendmessage") {
+        const sent = { ...payload.msg, token: req.headers.authorization };
+        f.sends.push(sent);
+        const result = await f.sendResult(sent);
+        if (typeof result?.raw === "string") {
+          res.writeHead(200, { "Content-Type": result.contentType || "application/json" });
+          return res.end(result.raw);
+        }
+        return typeof result === "number" ? json(res, result, { ret: 0 }) : json(res, 200, result);
+      }
+      if (url.pathname === "/ilink/bot/get_bot_qrcode") {
+        return json(res, 200, { qrcode: `test-qr-${++f.qrCodes}`, qrcode_img_content: "https://example.invalid/test-qr" });
+      }
+      if (url.pathname === "/ilink/bot/get_qrcode_status") {
+        const custom = await f.qrReply(url);
+        if (custom) return json(res, 200, custom);
+        return json(res, 200, {
+          status: "confirmed", ilink_bot_id: accountId, ilink_user_id: owner,
+          bot_token: "renewed-token", baseurl: f.backendUrl,
+          ...f.confirmation,
+        });
+      }
+      if (url.pathname === "/api/trigger") {
+        const { sessionId } = payload.target;
+        const key = sessionId
+          ? `${sessionId}:${payload.options.turnIdempotencyKey}` : payload.options.idempotencyKey;
+        f.triggers.push({ raw, payload, key });
+        let turn = admissions.get(key);
+        if (turn && turn.raw !== raw) {
+          return json(res, 409, { ok: false, errorCode: "idempotency_conflict" });
+        }
+        if (sessionId && !turn && ![...admissions.values()].some((v) => v.sid === sessionId)) {
+          return json(res, 404, { ok: false, errorCode: "session_not_found", error: "active session not found" });
+        }
+        if (!turn) {
+          const i = admissions.size + 1;
+          turn = { raw, payload, sid: sessionId || `session-${i}`, tid: `turn-${i}` };
+          admissions.set(key, turn);
+        }
+        if (f.holdTrigger(turn)) return;
+        const custom = f.admissionReply(turn);
+        return custom ? json(res, custom.status, custom.body)
+          : json(res, 200, { ok: true, target: { sessionId: turn.sid }, triggerId: turn.tid });
+      }
+      if (url.pathname.startsWith("/api/sessions/")) {
+        const tid = url.searchParams.get("triggerId");
+        f.resultRequests.push(tid);
+        const turn = [...admissions.values()].find((v) => v.tid === tid);
+        const custom = f.resultReply(turn, tid);
+        if (custom) return json(res, custom.status, custom.body);
+        return json(res, f.resultStatus, f.resultStatus === 200 ? f.result(turn) : { errorCode: "daemon_offline" });
+      }
+      if (url.pathname === "/c2c/download") {
+        f.downloads.push(url.searchParams.get("encrypted_query_param"));
+        const body = f.mediaResult(f.downloads.at(-1));
+        if (!body) return json(res, 500, {});
+        return res.end(body);
+      }
+      json(res, 404, { error: "unhandled_mock_endpoint" });
+    } catch (e) {
+      json(res, 500, { error: String(e) });
+    }
+  });
+  f.backendUrl = await listen(backend);
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input);
+    const local = [cdnOrigin, qrRelay].includes(url.origin) ? new URL(url.pathname + url.search, f.backendUrl) : url;
+    assert.equal(local.hostname, "127.0.0.1", "integration tests only allow loopback requests");
+    if (url.pathname.endsWith("/get_qrcode_status")) {
+      f.qrPolls.push({ origin: url.origin, qrcode: url.searchParams.get("qrcode"), code: url.searchParams.get("verify_code") });
+    }
+    let snapshot;
+    if (local.pathname.endsWith("/getupdates")) {
+      snapshot = f.pollSnapshot;
+      f.pollSnapshot = null;
+    } else if (local.pathname.endsWith("/sendmessage")) {
+      snapshot = f.sendSnapshot;
+      f.sendSnapshot = null;
+    }
+    const response = await nativeFetch(local, init);
+    if (!snapshot) return response;
+    // Deliver a response already buffered by the transport even after cancellation.
+    const body = await response.text();
+    snapshot.captured.resolve();
+    await snapshot.release.promise;
+    return new Response(body, { status: response.status });
+  };
+
+  f.saved = { key: accountKey(accountId) };
+  if (accountExists) {
+    saveAccount(privateHome, {
+      accountId, ownerUserId: owner, botId, allowFrom, token: "initial-token",
+      baseUrl: f.backendUrl, apiUrl: f.backendUrl, enabled: true,
+    });
+    if (!legacy) initializeAccountInbox(privateHome, f.saved.key);
+  }
+  f.state = () => loadAccountState(privateHome, f.saved.key);
+  f.start = async () => {
+    // Bun ignores file-URL query strings when caching modules. Import a fresh
+    // copy so service globals and the control credential are reset on restart.
+    const instance = join(root, `instance-${++generation}`);
+    await cp(dist, instance, { recursive: true });
+    plugin = (await import(pathToFileURL(join(instance, "service", "server.js")).href)).createServer();
+    pluginUrl = await listen(plugin);
+    const path = join(privateHome, "control.json");
+    writePrivate(path, { ...readPrivate(path, {}), port: plugin.address().port });
+  };
+  f.stop = async () => { await close(plugin); };
+  f.startProcess = async () => {
+    child = spawn(process.execPath, [fileURLToPath(new URL("../dist/service/server.js", import.meta.url))], {
+      env: { ...process.env }, stdio: ["ignore", "ignore", "inherit"],
+    });
+    await once(child, "spawn");
+  };
+  f.stopProcess = async (signal = "SIGTERM") => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, "exit");
+    child.kill(signal);
+    return await exited;
+  };
+  function updateResponse(res, batch) {
+    if (typeof batch !== "string") return json(res, 200, batch);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(batch);
+  }
+  f.publish = (cursor, batch) => {
+    batches.set(cursor, batch);
+    for (const res of waiters.get(cursor) || []) updateResponse(res, batch);
+    waiters.delete(cursor);
+  };
+  f.batch = (cursor, next, ...msgs) => f.publish(cursor, { ret: 0, get_updates_buf: next, msgs });
+  f.control = async (action, body, expectedStatus = 200) => {
+    const token = readPrivate(join(privateHome, "control.json")).token;
+    const res = await fetch(`${pluginUrl}/control/${action}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+    });
+    const data = await res.json();
+    assert.equal(res.status, expectedStatus, JSON.stringify(data));
+    return data;
+  };
+  f.configure = async (patch) => {
+    const { accounts } = await f.control("status");
+    const { configRevision } = accounts.find((a) => a.key === f.saved.key);
+    return f.control("configure", { account: f.saved.key, expectedRevision: configRevision, ...patch });
+  };
+  f.enable = (enabled) => f.configure({ enabled });
+  return f;
+}
+
+test("separate contacts keep separate admissions and routes for matching message IDs", testOptions, async (t) => {
+  const f = await fixture(t, [friend, "other", "another"]);
+  f.mediaResult = (query) => Buffer.from(query);
+  f.batch("", "c1",
+    message(1, "same text"), message(1, "same text", friend), message(1, "same text"),
+    withFile(message(2, "first text", "other"), "first attachment"),
+    withFile(message(2, "second text", "another"), "second attachment"),
+    message(3, "denied text", "not-allowed"),
+  );
+  f.batch("c1", "c2", message(1, "same text", friend));
+  await f.start();
+  await until(() => f.state().cursor === "c2" && f.state().dedupeIds.length === 4, "each authorized message to complete once");
+  const st = f.state();
+  assert.equal(f.triggers.length, 4);
+  assert.equal(new Set(f.triggers.map((v) => v.payload.source.requestId)).size, 4);
+  assert.equal(new Set(f.triggers.map((v) => v.key)).size, 4);
+  assert.equal(new Set(Object.values(st.routes)).size, 4);
+  assert.deepEqual(Object.fromEntries(f.sends.map((m) => [m.to_user_id, m.item_list[0].text_item.text])), {
+    [owner]: "same text", [friend]: "same text", other: "first text", another: "second text",
+  });
+  const files = f.triggers.filter((v) => v.payload.envelope.rawText !== "same text")
+    .map((v) => v.payload.instruction.match(/<file n="1" path="([^"]+)"/)[1]);
+  assert.notEqual(files[0], files[1]);
+  assert.deepEqual((await Promise.all(files.map((file) => readFile(file, "utf8")))).sort(), ["first attachment", "second attachment"]);
+});
+
+test("pausing preserves unstarted jobs and resumes the same contact in order", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.batch("", "c1", message(1, "first"), message(2, "second"));
+  await f.start();
+  await until(() => f.state().pending[0]?.status === "running", "the first admission");
+  await f.enable(false);
+  const paused = f.state();
+  assert.equal(paused.cursor, "c1");
+  assert.deepEqual(paused.pending.map((job) => job.status), ["running", "received"]);
+  assert.equal(f.triggers.length, 1);
+  assert.equal(f.sends.length, 0);
+  await f.enable(true);
+  await until(() => f.state().dedupeIds.length === 2, "both messages after resume");
+  assert.equal(f.triggers.length, 2);
+  assert.ok(f.triggers[1].payload.options.turnIdempotencyKey);
+  assert.equal(f.triggers[1].payload.target.sessionId, f.state().routes[`${botId}:${owner}`]);
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["first", "second"]);
+});
+
+test("a response buffered by a stopped poller cannot update state after resume", testOptions, async (t) => {
+  const f = await fixture(t);
+  const snapshot = { captured: deferred(), release: deferred() };
+  f.pollSnapshot = snapshot;
+  f.batch("", "old-cursor", message(1, "old response"));
+  await f.start();
+  await snapshot.captured.promise;
+  try {
+    await f.enable(false);
+    f.batch("", "new-cursor", message(2, "new response"));
+    await f.enable(true);
+    await until(() => f.state().cursor === "new-cursor", "the new poller's cursor");
+  } finally {
+    snapshot.release.resolve();
+  }
+  await until(() => f.state().dedupeIds.includes(`${owner}:2`), "only the current message to complete");
+  assert.equal(f.state().cursor, "new-cursor");
+  assert.equal(f.triggers.length, 1);
+  assert.equal(f.sends[0].item_list[0].text_item.text, "new response");
+});
+
+test("a rejected reply is recorded without blocking later messages", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.sendResult = (m) => m.item_list[0].text_item.text === "invalid reply" ? 400 : 200;
+  f.batch("", "c1", message(1, "invalid reply"));
+  await f.start();
+  await until(() => f.state().failed.length === 1, "the rejected reply to be recorded");
+  f.batch("c1", "c2", message(2, "new contact", friend), message(3, "same contact"));
+  await until(() => f.state().cursor === "c2" && f.state().dedupeIds.length === 3, "the later messages to complete");
+  assert.deepEqual(f.state().pending, []);
+  const failure = f.state().failed[0];
+  assert.equal(failure.phase, "sending");
+  assert.equal(failure.error, "ilink_http_400");
+  assert.equal(f.sends.filter((m) => m.context_token.endsWith(":1")).length, 1);
+  const status = (await f.control("status")).accounts[0];
+  assert.equal(status.failedCount, 1);
+  assert.equal(status.deliveryError, "ilink_http_400");
+  assert.equal(status.lastError, null);
+  assert.ok(!("pending" in status));
+});
+
+test("a stalled send does not stop the receive loop or another contact's replies", testOptions, async (t) => {
+  const f = await fixture(t);
+  const blocked = deferred();
+  const release = deferred();
+  f.sendResult = async (m) => {
+    if (m.client_id !== "failed-send") return 200;
+    blocked.resolve();
+    await release.promise;
+    return 500;
+  };
+  const st = f.state();
+  st.pending.push({
+    id: `${owner}:1`, senderId: owner, status: "sending", attempts: 7,
+    chunks: [{ text: "stalled", clientId: "failed-send", sent: false }],
+  });
+  saveAccountState(f.privateHome, f.saved.key, st);
+  await f.start();
+  try {
+    await blocked.promise;
+    f.batch("", "c1", message(2, "other reply", friend));
+    await until(() => f.state().dedupeIds.includes(`${friend}:2`), "the other contact to finish during a stalled send");
+    assert.equal(f.state().cursor, "c1");
+    assert.equal(f.state().failed.length, 0);
+  } finally {
+    release.resolve();
+  }
+  await until(() => f.state().held[0]?.lastError === "ilink_http_500", "the ambiguous delivery to be held");
+  assert.deepEqual(f.state().failed, []);
+  assert.ok(!f.state().dedupeIds.includes(`${owner}:1`));
+});
+
+test("a transient failure preserves chunk progress and backoff across a restart", testOptions, async (t) => {
+  const f = await fixture(t);
+  const answer = "A".repeat(3000) + "B".repeat(3000) + "C".repeat(50);
+  let failOnce = true;
+  f.result = () => ({ state: "completed", output: { content: answer } });
+  f.sendResult = (m) => {
+    if (m.item_list[0].text_item.text.startsWith("B") && failOnce) {
+      failOnce = false;
+      return 500;
+    }
+    return 200;
+  };
+  f.batch("", "c1", message(1, "long answer"));
+  await f.start();
+  const backoff = await until(() => f.state().pending.find((j) => j.attempts === 1), "persisted retry metadata");
+  assert.deepEqual(backoff.chunks.map((chunk) => chunk.sent), [true, false, false]);
+  assert.ok(backoff.nextAttemptAt > Date.now());
+  await f.stop();
+  await f.start();
+  await until(() => f.state().dedupeIds.length === 1, "the remaining chunks after service restart");
+  assert.equal(f.triggers.length, 1);
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text[0]), ["A", "B", "B", "C"]);
+  assert.equal(f.sends[1].client_id, f.sends[2].client_id);
+  assert.notEqual(f.sends[0].client_id, f.sends[2].client_id);
+});
+
+test("a running turn can reply after a real plugin process is killed and restarted", testOptions, async (t) => {
+  const f = await fixture(t);
+  let polled = false;
+  f.result = () => {
+    polled = true;
+    return { state: "running" };
+  };
+  f.batch("", "c1", message(1, "pending result"));
+  await f.startProcess();
+  await until(() => polled && f.state().pending[0]?.status === "running", "the persisted running turn to be polled");
+  assert.deepEqual(await f.stopProcess("SIGKILL"), [null, "SIGKILL"]);
+  f.result = () => ({ state: "completed", output: { content: "late answer" } });
+  await f.startProcess();
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the late reply after restart");
+  assert.equal(f.triggers.length, 1);
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["late answer"]);
+  assert.equal(f.state().cursor, "c1");
+});
+
+test("a lost admission response replays the exact stored request without another media fetch", testOptions, async (t) => {
+  const f = await fixture(t);
+  const attachment = withFile(message(1, "with attachment"), "test-param");
+  f.holdTrigger = () => true;
+  f.batch("", "c1", attachment);
+  await f.start();
+  const first = await until(() => f.triggers[0], "the first Core admission");
+  const [job] = f.state().pending;
+  assert.equal(job.status, "admitting");
+  assert.equal(job.request, first.raw);
+  assert.equal(job.message, undefined, "do not keep the CDN token in the prepared job");
+  const [, path] = first.payload.instruction.match(/<file n="1" path="([^"]+)"/);
+  assert.equal(await readFile(path, "utf8"), "mock attachment");
+
+  await f.stop();
+  f.holdTrigger = () => false;
+  f.mediaResult = () => null;
+  await f.start();
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the reply from the recovered admission");
+  assert.equal(f.triggers.length, 2);
+  assert.equal(f.triggers[1].raw, first.raw);
+  assert.equal(f.sends.length, 1);
+  assert.deepEqual(f.downloads, ["test-param"]);
+});
+
+test("a stale route falls back to a persisted fresh admission", testOptions, async (t) => {
+  const f = await fixture(t);
+  const st = f.state();
+  st.routes[`${botId}:${owner}`] = "stale-session";
+  saveAccountState(f.privateHome, f.saved.key, st);
+  f.holdTrigger = () => true;
+  f.batch("", "c1", message(1, "recover stale route"));
+  await f.start();
+  const fallback = await until(() => f.triggers[1], "the fresh fallback");
+  const first = f.triggers[0].payload;
+  assert.equal(first.target.sessionId, "stale-session");
+  assert.equal(fallback.payload.target.sessionId, undefined);
+  assert.equal(fallback.payload.options.idempotencyKey, first.options.turnIdempotencyKey);
+  assert.equal(fallback.raw, f.state().pending[0].request);
+
+  await f.stop();
+  f.holdTrigger = () => false;
+  await f.start();
+  await until(() => f.state().dedupeIds.length === 1, "the persisted fallback to finish");
+  assert.equal(f.triggers.length, 3);
+  assert.equal(f.triggers[2].raw, fallback.raw);
+  assert.equal(f.sends.length, 1);
+});
+
+test("renewal after -14 preserves the Bot and allowlist and resumes both contacts", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.sendResult = (m) => m.token === "Bearer initial-token" ? { ret: -14 } : 200;
+  f.batch("", "c1", message(1, "first"), message(2, "second", friend));
+  await f.start();
+  await until(() => f.state().lastError === "ilink_send_ret_-14", "credential-expired pause");
+  const status = (await f.control("status")).accounts[0];
+  assert.equal(status.enabled, false);
+  assert.equal(status.running, false);
+  assert.equal(f.state().pending.length, 2);
+  assert.equal(f.state().pending.find((j) => j.status === "sending").attempts, 0);
+  assert.equal(f.state().failed.length, 0);
+  await f.control("login", { account: f.saved.key });
+  await until(() => f.state().dedupeIds.length === 2, "both replies after renewal");
+  const renewed = f.sends.filter((m) => m.token === "Bearer renewed-token");
+  assert.deepEqual(renewed.map((m) => m.to_user_id).sort(), [owner, friend].sort());
+  assert.equal(f.sends[0].client_id, renewed.find((m) => m.to_user_id === f.sends[0].to_user_id).client_id);
+  const renewedStatus = (await f.control("status")).accounts[0];
+  assert.deepEqual(renewedStatus.allowFrom, [friend]);
+  assert.equal(renewedStatus.botId, botId);
+  assert.equal(renewedStatus.failedCount, 0);
+  assert.ok(f.polls.some((poll) => poll.token === "Bearer renewed-token"));
+});
+
+test("a -14 poll failure preserves the cursor and pause reason", testOptions, async (t) => {
+  const f = await fixture(t);
+  const st = f.state();
+  st.cursor = "saved-cursor";
+  saveAccountState(f.privateHome, f.saved.key, st);
+  f.failPoll = () => ({ errcode: -14, get_updates_buf: "do-not-commit", msgs: [message(1, "do not stage")] });
+  await f.start();
+  await until(() => f.state().lastError === "ilink_getupdates_err_-14", "the poller to pause");
+  const status = (await f.control("status")).accounts[0];
+  assert.equal(status.enabled, false);
+  assert.equal(status.running, false);
+  assert.equal(f.state().cursor, "saved-cursor");
+  assert.deepEqual(f.state().pending, []);
+});
+
+test("a rebind cannot resume a pending admission in the previous Bot", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.holdTrigger = (turn) => turn.payload.target.botId === botId;
+  f.batch("", "c1", message(1, "old bot"), message(2, "new bot"));
+  await f.start();
+  await until(() => f.triggers[0], "the admission to the old Bot");
+  await f.configure({ botId: "replacement" });
+  await until(() => f.state().dedupeIds.length === 2, "both prepared and unprepared jobs to settle");
+  assert.equal(f.state().failed[0].error, "bot_binding_changed");
+  assert.deepEqual(f.triggers.map((v) => v.payload.target.botId), [botId, "replacement"]);
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["new bot"]);
+});
+
+test("upgrade detaches known shared routes but preserves existing valid pending chunks", testOptions, async (t) => {
+  const f = await fixture(t, [friend, "other"], { legacy: true });
+  saveAccountState(f.privateHome, f.saved.key, {
+    cursor: "c1",
+    routes: { [`${botId}:${owner}`]: "shared", [`${botId}:${friend}`]: "shared", [`${botId}:other`]: "isolated" },
+    dedupeIds: [],
+    pending: [
+      { id: `${owner}:1`, senderId: owner, sessionId: "shared", status: "sending", chunks: [{ text: "shared", clientId: "discard" }] },
+      { id: "other:2", senderId: "other", sessionId: "isolated", status: "sending", chunks: [
+        { text: "already sent", clientId: "legacy-first", sent: true },
+        { text: "not yet sent", clientId: "legacy-second", sent: false },
+      ] },
+    ],
+  });
+  await f.start();
+  await until(() => f.state().dedupeIds.length === 2, "the valid legacy job to complete");
+  assert.equal(f.state().failed[0].error, "shared_session_route");
+  assert.deepEqual(f.state().routes, { [`${botId}:other`]: "isolated" });
+  assert.deepEqual(f.sends.map((m) => m.client_id), ["legacy-second"]);
+  assert.equal(f.polls.length, 0, "legacy delivery must not start inbound polling");
+});
+
+test("an explicit empty allowlist clears it on renewal without resuming a manual pause", testOptions, async (t) => {
+  const f = await fixture(t);
+  await f.start();
+  await f.enable(false);
+  await f.control("login", { account: f.saved.key, allowFrom: [] });
+  const status = await until(async () => {
+    const res = await f.control("status");
+    return res.login?.status === "confirmed" && res.accounts[0];
+  }, "manual renewal");
+  assert.deepEqual(status.allowFrom, []);
+  assert.equal(status.botId, botId);
+  assert.equal(status.enabled, false);
+  assert.equal(status.receiving, false);
+});
+
+test("targeted renewal rejects a QR scan for a different account", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.confirmation.ilink_bot_id = "different-wechat-account";
+  await f.start();
+  await f.control("login", { account: f.saved.key });
+  const res = await until(async () => {
+    const status = await f.control("status");
+    return status.login?.status === "failed" && status;
+  }, "a mismatched QR enrollment to be rejected");
+  assert.equal(res.login.error, "renew_account_mismatch");
+  assert.deepEqual(res.accounts.map((a) => a.accountId), [accountId]);
+});
+
+test("a new QR enrollment starts receiving without a legacy cutover", testOptions, async (t) => {
+  const f = await fixture(t, [], { accountExists: false });
+  await f.start();
+  await f.control("login", { botId, baseUrl: f.backendUrl });
+  await until(() => f.polls.length > 0, "a new account's first poll");
+  const { accounts: [acct] } = await f.control("status");
+  assert.equal(acct.needsLegacyCutover, false);
+  assert.equal(acct.receiving, true);
+  assert.equal(f.state().inboxVersion, INBOX_VERSION);
+});
+
+test("an existing account cannot replay old messages until cutover is reviewed", testOptions, async (t) => {
+  const f = await fixture(t, [friend], { legacy: true });
+  f.batch("", "c1", message(1, "already admitted by v0.1.2"), message(1, "other contact with same ID", friend));
+  await f.start();
+  assert.equal((await f.control("status")).accounts[0].needsLegacyCutover, true);
+  await f.control("cutover", { account: accountId }, 400);
+  assert.deepEqual(f.polls, []);
+  assert.deepEqual(f.triggers, []);
+  assert.equal(f.state().cursor, "");
+  await f.control("cutover", { account: accountId, reviewed: true, handled: [`${owner}:1`] });
+  await until(() => f.state().dedupeIds.includes(`${friend}:1`), "only the unhandled contact to finish");
+  assert.equal(f.state().cursor, "c1");
+  assert.equal(f.triggers.length, 1);
+  assert.equal(f.triggers[0].payload.envelope.rawText, "other contact with same ID");
+  assert.deepEqual(f.sends.map((m) => m.to_user_id), [friend]);
+  assert.ok(f.state().dedupeIds.includes(`${owner}:1`), "also leave a dedupe entry that v0.1.2 reads");
+});
+
+test("rollback refuses pending jobs and freezes an empty inbox across restart", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.holdTrigger = () => true;
+  f.batch("", "c1", message(1, "pending admission"));
+  await f.start();
+  await until(() => f.triggers.length === 1, "the pending admission");
+  const blocked = await f.control("rollback", { action: "prepare" }, 409);
+  assert.equal(blocked.error, "rollback_pending_jobs");
+  assert.deepEqual(blocked.accounts, [f.saved.key]);
+  assert.equal((await f.control("status")).rollbackPrepared, false);
+
+  await f.stop();
+  f.holdTrigger = () => false;
+  await f.start();
+  await until(() => f.state().pending.length === 0, "the recovered admission to drain");
+  assert.equal((await f.control("rollback", { action: "prepare" })).rollbackPrepared, true);
+  const polls = f.polls.length;
+
+  await f.stop();
+  f.batch("c1", "c2", message(2, "new input after rollback preparation"));
+  await f.start();
+  const frozen = await f.control("status");
+  assert.equal(frozen.rollbackPrepared, true);
+  assert.equal(frozen.accounts[0].receiving, false);
+  assert.equal(f.state().cursor, "c1");
+  assert.equal(f.polls.length, polls);
+  const cancelled = await f.control("rollback", { action: "cancel" });
+  assert.equal(cancelled.rollbackPrepared, false);
+  assert.equal(cancelled.accounts[0].needsLegacyCutover, true, "the old service could have run in between");
+  await f.control("cutover", { account: accountId, reviewed: true });
+  await until(() => f.state().dedupeIds.includes(`${owner}:2`), "new input after cutover");
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["pending admission", "new input after rollback preparation"]);
+});
+
+test("the original admission is preserved after eight transient Core failures", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.admissionReply = () => ({ status: 503, body: { errorCode: "daemon_offline" } });
+  f.batch("", "c1", message(1, "retry this same request"));
+  await f.start();
+  await until(() => f.state().pending[0]?.attempts === 1, "persisted admission retry");
+  await f.stop();
+  const st = f.state();
+  const body = st.pending[0].request;
+  // Seed a later point in the same backoff series instead of waiting two minutes.
+  st.pending[0].attempts = 7;
+  st.pending[0].nextAttemptAt = 0;
+  saveAccountState(f.privateHome, f.saved.key, st);
+  await f.start();
+  await until(() => f.state().pending[0]?.attempts === 8, "the eighth admission failure");
+  const after = f.state();
+  assert.equal(after.pending[0].request, body);
+  assert.equal(after.pending[0].status, "admitting");
+  assert.equal(after.failed.length, 0);
+  assert.equal((await f.control("status")).accounts[0].waitingForCoreCount, 1);
+  assert.deepEqual(after.dedupeIds, []);
+  await f.stop();
+  after.pending[0].nextAttemptAt = 0;
+  saveAccountState(f.privateHome, f.saved.key, after);
+  f.admissionReply = () => null;
+  await f.start();
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the same Core turn to produce a reply");
+  assert.equal(f.triggers.length, 3);
+  assert.ok(f.triggers.every((turn) => turn.raw === body));
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["retry this same request"]);
+});
+
+test("a completed answer is recovered after the eighth failed result lookup", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.batch("", "c1", message(1, "result appears after an outage"));
+  await f.start();
+  await until(() => f.state().pending[0]?.status === "running", "the initial admission");
+  await f.stop();
+  const st = f.state();
+  st.pending[0].attempts = 7;
+  st.pending[0].nextAttemptAt = 0;
+  saveAccountState(f.privateHome, f.saved.key, st);
+  f.resultStatus = 503;
+  await f.start();
+  await until(() => f.state().pending[0]?.attempts === 8, "the eighth result failure");
+  await f.stop();
+  const after = f.state();
+  assert.deepEqual(after.dedupeIds, []);
+  assert.deepEqual(after.failed, []);
+  assert.equal(after.pending[0].triggerId, st.pending[0].triggerId);
+  assert.equal(after.pending[0].sessionId, st.pending[0].sessionId);
+  // A restarting Core may be reachable before it can look up the receipt.
+  after.pending[0].nextAttemptAt = 0;
+  saveAccountState(f.privateHome, f.saved.key, after);
+  f.resultStatus = 200;
+  f.result = () => ({ ok: true, state: "not_found" });
+  await f.start();
+  await until(() => f.state().pending[0]?.lastError === "botmux_result_not_found", "a temporarily missing result");
+  await f.stop();
+  const recovering = f.state();
+  recovering.pending[0].nextAttemptAt = 0;
+  saveAccountState(f.privateHome, f.saved.key, recovering);
+  f.result = (turn) => ({ state: "completed", output: { content: turn.payload.envelope.rawText } });
+  await f.start();
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the completed answer to be delivered");
+  assert.equal(f.triggers.length, 1);
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["result appears after an outage"]);
+});
+
+test("a durable failed admission sends a generic notice without reopening the turn", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.holdTrigger = () => true;
+  f.batch("", "c1", message(1, "one interrupted request"));
+  await f.start();
+  await until(() => f.triggers.length === 1, "the initial admission");
+  await f.stop();
+  f.holdTrigger = () => false;
+  f.admissionReply = (turn) => ({
+    status: 200,
+    body: {
+      ok: false, state: "failed", errorCode: "no_output", error: "internal diagnostics",
+      idempotent: true, triggerId: turn.tid, target: { kind: "turn", sessionId: turn.sid },
+    },
+  });
+  await f.start();
+  await until(() => f.state().failed[0]?.error === "no_output", "the failure notice to complete");
+  assert.equal(f.triggers.length, 2);
+  assert.equal(f.triggers[0].raw, f.triggers[1].raw);
+  assert.deepEqual(f.resultRequests, []);
+  assert.deepEqual(f.state().routes, {});
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0].item_list[0].text_item.text, /本轮任务未能完成/);
+  assert.doesNotMatch(f.sends[0].item_list[0].text_item.text, /internal diagnostics/);
+});
+
+test("a send acknowledgment received during pause is not replayed after resume", testOptions, async (t) => {
+  const f = await fixture(t);
+  const snapshot = { captured: deferred(), release: deferred() };
+  f.sendSnapshot = snapshot;
+  f.batch("", "c1", message(1, "one reply"));
+  await f.start();
+  try {
+    await snapshot.captured.promise;
+    await f.enable(false);
+    await f.enable(true);
+  } finally {
+    snapshot.release.resolve();
+  }
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the first send acknowledgment to be saved");
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.state().cursor, "c1");
+});
+
+test("a stale editor cannot restore revoked access, even after a service restart", testOptions, async (t) => {
+  const f = await fixture(t);
+  await f.start();
+  const [old] = (await getSettings(f.settingsApi)).accounts;
+  assert.deepEqual(old.allowFrom, [friend]);
+  assert.equal((await f.control("configure", { account: accountId, allowFrom: [] }, 409)).error, "account_config_changed");
+
+  await cli["wechat:configure"].run({ args: ["--account", accountId, "--allow-from", ""] });
+  const [revoked] = (await f.control("status")).accounts;
+  assert.notEqual(revoked.configRevision, old.configRevision);
+  assert.deepEqual(revoked.allowFrom, []);
+  await f.stop();
+  await f.start();
+  const result = await saveSettings(f.settingsApi, {
+    action: "configure", payload: { account: old.key, expectedRevision: old.configRevision, allowFrom: old.allowFrom, botId: "other-bot" },
+  });
+  assert.deepEqual(result, { ok: false, error: "account_config_changed" });
+  assert.equal((await f.control("configure", { account: old.key, expectedRevision: old.configRevision, enabled: false }, 409)).error,
+    "account_config_changed");
+  const [current] = (await f.control("status")).accounts;
+  assert.equal(current.configRevision, revoked.configRevision);
+  assert.equal(current.botId, botId);
+
+  f.batch("", "c1", message(1, "not authorized", friend), message(2, "still authorized"));
+  await until(() => f.state().dedupeIds.includes(`${owner}:2`), "the owner reply");
+  assert.equal(f.triggers.length, 1);
+  assert.deepEqual(f.sends.map((m) => m.to_user_id), [owner]);
+});
+
+test("an unconfirmed send is held with chunk progress and retried using the same client ID", testOptions, async (t) => {
+  const f = await fixture(t);
+  const jobId = `${owner}:1`;
+  const st = f.state();
+  st.pending.push({
+    id: jobId, senderId: owner, status: "sending", attempts: 7,
+    chunks: [
+      { clientId: "acknowledged-chunk", text: "first", sent: true },
+      { clientId: "unconfirmed-chunk", text: "last", sent: false },
+    ],
+  });
+  saveAccountState(f.privateHome, f.saved.key, st);
+  f.sendResult = (m) => m.client_id === "unconfirmed-chunk"
+    ? { raw: "<html>not iLink JSON</html>", contentType: "text/html" } : 200;
+  await f.start();
+  await until(() => f.state().held.length === 1, "the ambiguous reply to be held");
+  assert.equal(f.state().held[0].lastError, "ilink_send_unconfirmed");
+  assert.deepEqual(f.state().held[0].chunks.map((c) => c.sent), [true, false]);
+  assert.deepEqual(f.state().dedupeIds, []);
+  assert.deepEqual(f.state().failed, []);
+
+  await f.stop();
+  f.batch("", "c1", message(1, "redelivered"), message(2, "next from the same contact"));
+  await f.start();
+  await until(() => f.state().dedupeIds.includes(`${owner}:2`), "the next job to finish");
+  assert.deepEqual(f.triggers.map((turn) => turn.payload.envelope.rawText), ["next from the same contact"]);
+  assert.equal((await f.control("rollback", { action: "prepare" }, 409)).error, "rollback_pending_jobs");
+  await assert.rejects(cli["wechat:logout"].run({ args: ["--account", accountId] }), /logout_pending_jobs/);
+  const listed = JSON.parse(await cli["wechat:queue"].run({ args: ["list", "--account", accountId] }));
+  assert.equal(listed.held[0].id, jobId);
+  assert.equal(listed.held[0].sentChunks, 1);
+  assert.ok(!JSON.stringify(listed).includes("unconfirmed-chunk"));
+  f.sendResult = () => ({ errcode: 0 });
+  await cli["wechat:queue"].run({ args: ["retry", "--account", accountId, "--job", jobId] });
+  await until(() => f.state().dedupeIds.includes(jobId), "an explicit iLink acknowledgment");
+  assert.deepEqual(f.state().held, []);
+  assert.equal(f.sends.filter((m) => m.client_id === "unconfirmed-chunk").length, 2);
+  assert.ok(!f.sends.some((m) => m.client_id === "acknowledged-chunk"));
+  assert.equal(f.triggers.length, 1);
+});
+
+test("repeated exact Core receipt misses release the lane without replaying the turn", testOptions, async (t) => {
+  const f = await fixture(t);
+  const missing = `${owner}:1`;
+  f.result = (turn) => turn.tid === "turn-1" ? { ok: true, state: "not_found" }
+    : { state: "completed", output: { content: turn.payload.envelope.rawText } };
+  f.batch("", "c1", message(1, "missing result"), message(2, "queued behind"));
+  await f.start();
+  await until(() => f.state().pending[0]?.missingAttempts === 1, "a definitive miss to be counted");
+  assert.equal(f.triggers.length, 1);
+  await f.stop();
+  const seeded = f.state();
+  const { sessionId, triggerId } = seeded.pending[0];
+  seeded.pending[0].attempts = 7;
+  seeded.pending[0].missingAttempts = 7;
+  seeded.pending[0].nextAttemptAt = 0;
+  saveAccountState(f.privateHome, f.saved.key, seeded);
+  f.resultReply = (turn, tid) => tid === triggerId
+    ? { status: 400, body: { ok: false, errorCode: "bad_request", triggerId } } : null;
+  await f.start();
+  await until(() => f.state().dedupeIds.includes(`${owner}:2`), "the next same-contact reply");
+  const [held] = f.state().held;
+  assert.equal(held.id, missing);
+  assert.equal(held.sessionId, sessionId);
+  assert.equal(held.triggerId, triggerId);
+  assert.equal(held.missingAttempts, 8);
+  assert.deepEqual(f.state().failed, []);
+  assert.ok(!f.state().dedupeIds.includes(missing));
+  assert.deepEqual(f.sends.map((m) => m.item_list[0].text_item.text), ["queued behind"]);
+
+  f.resultReply = (turn, tid) => tid === triggerId
+    ? { status: 200, body: { state: "completed", triggerId, output: { content: "recovered result" } } } : null;
+  await f.control("queue", { action: "retry", account: accountId, job: missing });
+  await until(() => f.state().dedupeIds.includes(missing), "the recovered result");
+  assert.equal(f.triggers.length, 2, "recovery must not make a third admission");
+  assert.equal(f.sends.at(-1).item_list[0].text_item.text, "recovered result");
+});
+
+test("an uncertain admission cannot switch to a new session on a later not-found reply", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.batch("", "c1", message(1, "establish a route"));
+  await f.start();
+  await until(() => f.state().dedupeIds.length === 1, "the original route");
+  f.admissionReply = () => ({ status: 503, body: { ok: false, errorCode: "daemon_offline" } });
+  f.batch("c1", "c2", message(2, "unknown admission outcome"));
+  await until(() => f.state().pending[0]?.lastError === "daemon_offline", "the unavailable admission");
+  await f.stop();
+  const st = f.state();
+  const { request } = st.pending[0];
+  assert.equal(JSON.parse(request).target.sessionId, "session-1");
+  st.pending[0].nextAttemptAt = 0;
+  saveAccountState(f.privateHome, f.saved.key, st);
+  f.admissionReply = () => ({ status: 404, body: { ok: false, errorCode: "session_not_found" } });
+  await f.start();
+  await until(() => f.state().pending[0]?.lastError === "session_not_found", "the missing original session");
+  assert.equal(f.state().pending[0].request, request);
+  assert.deepEqual(f.triggers.slice(1).map((turn) => turn.raw), [request, request]);
+  assert.deepEqual(f.state().dedupeIds, [`${owner}:1`]);
+});
+
+test("operators can hold an unstarted job, but discarding requires explicit confirmation", testOptions, async (t) => {
+  const f = await fixture(t);
+  const job = `${owner}:1`;
+  await f.start();
+  await f.enable(false);
+  const st = f.state();
+  st.pending.push({ id: job, status: "received", senderId: owner, message: { senderId: owner, messageId: "1", text: "queued" } });
+  saveAccountState(f.privateHome, f.saved.key, st);
+  const queue = (action, extra = {}, code) => f.control("queue", { account: accountId, action, job, ...extra }, code);
+  await queue("hold");
+  assert.equal((await queue("list")).held[0].id, job);
+  assert.equal((await queue("discard", {}, 400)).error, "discard_confirmation_required");
+  assert.deepEqual(f.state().dedupeIds, []);
+  await cli["wechat:queue"].run({ args: ["discard", "--account", accountId, "--job", job, "--confirm"] });
+  assert.deepEqual(f.state().held, []);
+  assert.deepEqual(f.state().dedupeIds, [job]);
+  assert.equal(f.state().failed[0].error, "discarded_by_operator");
+  assert.equal(f.triggers.length, 0);
+});
+
+test("a full held queue blocks additional holds without dropping either job", testOptions, async (t) => {
+  const f = await fixture(t);
+  const pending = { id: `${owner}:next`, status: "received", senderId: owner, message: { senderId: owner, messageId: "next", text: "queued" } };
+  await f.start();
+  await f.enable(false);
+  const st = f.state();
+  st.pending.push(pending);
+  st.held = Array.from({ length: 100 }, (_, i) => ({
+    ...pending, id: `${owner}:${i}`, message: { ...pending.message, messageId: String(i) },
+  }));
+  saveAccountState(f.privateHome, f.saved.key, st);
+  assert.equal((await f.control("queue", { account: accountId, action: "hold", job: pending.id }, 409)).error, "held_queue_full");
+  assert.deepEqual(f.state(), st);
+});
+
+test("a malformed entry is isolated, and large numeric IDs are journaled losslessly", testOptions, async (t) => {
+  const f = await fixture(t);
+  const malformed = { ...message(2, "bad"), item_list: { raw: "do not retain this payload" } };
+  const msgs = [
+    ...Array(105).fill(null), message("first-large", "first"), malformed, message("second-large", "second"),
+  ];
+  f.publish("", JSON.stringify({ ret: 0, get_updates_buf: "after-bad-entry", msgs })
+    .replace('"first-large"', "9007199254740992").replace('"second-large"', "9007199254740993"));
+  await f.start();
+  await until(() => f.state().dedupeIds.length === 2, "both valid messages to complete");
+  assert.deepEqual(f.state().dedupeIds, [`${owner}:9007199254740992`, `${owner}:9007199254740993`]);
+  assert.equal(new Set(f.triggers.map((turn) => turn.key)).size, 2);
+  assert.equal(f.state().cursor, "after-bad-entry");
+  assert.equal(f.polls.filter((p) => p.cursor === "").length, 1);
+  assert.equal(f.state().rejected.length, 100);
+  assert.equal(f.state().rejected.at(-1).reason, "invalid_item_list");
+  assert.equal((await f.control("status")).accounts[0].rejectedCount, 100);
+  assert.doesNotMatch(JSON.stringify(f.state().rejected), /do not retain/);
+});
+
+test("corrupt credentials and inboxes are isolated, redacted, and never reset", testOptions, async (t) => {
+  const f = await fixture(t);
+  const credentialKey = accountKey("bad-credentials");
+  const credentialDir = join(f.privateHome, "accounts", credentialKey);
+  await mkdir(credentialDir, { recursive: true, mode: 0o700 });
+  const credentialPath = join(credentialDir, "account.json");
+  const brokenCredentials = '{"token":"do-not-expose"';
+  await writeFile(credentialPath, brokenCredentials, { mode: 0o600 });
+  const stateAccount = saveAccount(f.privateHome, {
+    accountId: "bad-inbox", ownerUserId: owner, botId, token: "broken-inbox-token", baseUrl: f.backendUrl, enabled: true,
+  });
+  const statePath = join(f.privateHome, "accounts", stateAccount.key, "state.json");
+  const brokenState = { inboxVersion: INBOX_VERSION, cursor: "keep", pending: [{ status: "sending", chunks: [] }] };
+  writePrivate(statePath, brokenState);
+
+  f.batch("", "healthy-cursor", message(1, "healthy account still works"));
+  await f.start();
+  await until(() => f.state().dedupeIds.length === 1, "the healthy account to deliver");
+  const status = await f.control("status");
+  assert.equal(status.accounts.find((a) => a.key === credentialKey).storageError, "account:invalid_json");
+  assert.equal(status.accounts.find((a) => a.key === stateAccount.key).storageError, "inbox:invalid_pending_jobs");
+  assert.doesNotMatch(JSON.stringify(status), /do-not-expose|broken-inbox-token/);
+  const rollback = await f.control("rollback", { action: "prepare" }, 409);
+  assert.equal(rollback.error, "rollback_unreadable_accounts");
+  assert.deepEqual(new Set(rollback.accounts), new Set([credentialKey, stateAccount.key]));
+  await f.configure({ enabled: false });
+  assert.ok(f.polls.every((p) => p.token === "Bearer initial-token"));
+  await f.stop();
+  const offline = JSON.parse(await cli["wechat:status"].run());
+  assert.equal(offline.serviceRunning, false);
+  assert.equal(offline.accounts.filter((a) => a.storageError).length, 2);
+  assert.equal(await readFile(credentialPath, "utf8"), brokenCredentials);
+  assert.deepEqual(readPrivate(statePath), brokenState);
+});
+
+test("a QR renewal cannot overwrite a newer config when it carries explicit changes", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.qrReply = () => ({ status: "scaned" });
+  await f.start();
+  await f.control("login", { account: accountId, allowFrom: [friend] });
+  await until(async () => (await f.control("status")).login.status === "scaned", "a renewal scan");
+  await f.configure({ allowFrom: [] });
+  f.qrReply = () => null;
+  await until(async () => (await f.control("status")).login.error === "account_config_changed", "the conflict");
+  const status = await f.control("status");
+  assert.deepEqual(status.accounts[0].allowFrom, []);
+  assert.equal(status.login.status, "failed");
+  assert.equal(status.login.qrUrl, null);
+});
+
+test("QR pairing consumes each PIN once, follows the trusted relay, and then saves credentials", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, [], { accountExists: false });
+  let accepted = false;
+  const needsCode = { status: "confirmed_but_need_verifycode" };
+  f.qrReply = (url) => {
+    if (url.searchParams.get("verify_code") === "222222") {
+      accepted = true;
+      return { status: "scaned" };
+    }
+    if (!accepted) return needsCode;
+    if (f.qrPolls.at(-1).origin !== qrRelay) return { status: "scaned_but_redirect", redirect_host: new URL(qrRelay).hostname };
+    return null;
+  };
+  const login = async () => (await f.control("status")).login;
+  await f.start();
+  await f.control("login", { botId, baseUrl: f.backendUrl });
+  await until(async () => (await login()).status === "need_verifycode", "the normalized pairing state");
+  assert.deepEqual((await f.control("status")).accounts, []);
+  await f.control("verify", { code: "111111" });
+  assert.equal((await f.control("verify", { code: "222222" }, 409)).error, "qr_code_already_pending");
+  await until(async () => (await login()).error === "qr_incorrect_code", "the rejected PIN feedback");
+  await until(() => f.qrPolls.length >= 3 && f.qrPolls.at(-1).code === null, "another poll without the rejected PIN");
+  await f.control("verify", { code: "222222" });
+  await until(async () => (await login()).status === "confirmed", "confirmation on the relay");
+  assert.deepEqual(f.qrPolls.filter((p) => p.code).map((p) => p.code), ["111111", "222222"]);
+  assert.equal(f.qrPolls.at(-1).origin, qrRelay);
+  assert.equal((await login()).qrUrl, null);
+  assert.equal((await f.control("status")).accounts[0].accountId, accountId);
+});
+
+test("QR lockout and expiry replace the code only up to the configured limit", testOptions, async (t) => {
+  const f = await fixture(t, [], { accountExists: false });
+  f.qrReply = (url) => ({
+    status: url.searchParams.get("qrcode") === "test-qr-1" ? "verify_code_blocked" : "expired",
+  });
+  await f.start();
+  await f.control("login", { botId, baseUrl: f.backendUrl });
+  await until(async () => (await f.control("status")).login.error === "qr_replaced_after_block", "the QR replacement");
+  const expired = await until(async () => {
+    const { login } = await f.control("status");
+    return login.status === "expired" && login;
+  }, "the final expiry");
+  assert.equal(f.qrCodes, 3);
+  assert.deepEqual(f.qrPolls.map((p) => p.qrcode), ["test-qr-1", "test-qr-2", "test-qr-3"]);
+  assert.equal(expired.qrDataUrl, null);
+  assert.deepEqual((await f.control("status")).accounts, []);
+});
+
+test("a confirmation arriving past the QR deadline cannot enroll an account", testOptions, async (t) => {
+  const f = await fixture(t, [], { accountExists: false });
+  const entered = deferred();
+  const release = deferred();
+  f.qrReply = async () => {
+    if (f.qrPolls.length === 1) return { status: "scaned" };
+    entered.resolve();
+    await release.promise;
+    return null;
+  };
+  await f.start();
+  const login = await f.control("login", { botId, baseUrl: f.backendUrl });
+  try {
+    await until(async () => (await f.control("status")).login.status === "scaned", "the scan");
+    await entered.promise;
+    const now = Date.now;
+    const shift = login.expiresAt + 1 - now();
+    t.mock.method(Date, "now", () => now() + shift);
+  } finally {
+    release.resolve();
+  }
+  const expired = await until(async () => {
+    const status = await f.control("status");
+    return status.login.status === "expired" && status;
+  }, "local expiry after scan");
+  assert.equal(expired.login.error, "qr_deadline_exceeded");
+  assert.equal(expired.login.qrUrl, null);
+  assert.deepEqual(expired.accounts, []);
+});
+
+test("QR rejects a non-WeChat relay and reports server-side already-bound state", testOptions, async (t) => {
+  const f = await fixture(t, [], { accountExists: false });
+  f.qrReply = () => ({ status: "scaned_but_redirect", redirect_host: "relay.example.invalid" });
+  await f.start();
+  const login = async () => (await f.control("status")).login;
+  await f.control("login", { botId, baseUrl: f.backendUrl });
+  await until(async () => (await login()).error === "qr_invalid_redirect", "a rejected QR relay");
+  assert.deepEqual(f.qrPolls.map((p) => p.origin), [f.backendUrl]);
+  f.qrReply = () => ({ status: "binded_redirect" });
+  await f.control("login", { botId, baseUrl: f.backendUrl });
+  await until(async () => (await login()).error === "qr_already_bound", "the already-bound response");
+  assert.deepEqual((await f.control("status")).accounts, []);
+});
+
+test("logout preserves unfinished work without consent and removes only that account's state and media when confirmed", testOptions, async (t) => {
+  const f = await fixture(t);
+  f.batch("", "c1", withFile(message(1, "ordinary file"), "ordinary-attachment"));
+  await f.start();
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the file message to complete");
+  const [path] = f.triggers[0].payload.instruction.match(/<file n="1" path="([^"]+)"/).slice(1);
+  assert.equal(await readFile(path, "utf8"), "mock attachment");
+  const other = saveAccount(f.privateHome, { accountId: "other-account", enabled: false });
+  const otherPath = join(accountMediaDir(f.privateHome, other.key), "keep.txt");
+  writePrivateBytes(otherPath, "keep this account's media");
+
+  f.holdTrigger = () => true;
+  f.batch("c1", "c2", message(2, "waiting for receipt"), message(3, "queued"));
+  await until(() => f.triggers.length === 2, "the unfinished Core admission");
+  const denial = await f.control("logout", { account: accountId }, 409);
+  assert.deepEqual(denial, { error: "logout_pending_jobs", pendingCount: 2, heldCount: 0 });
+  assert.equal(f.state().cursor, "c2");
+  assert.equal(await readFile(path, "utf8"), "mock attachment");
+
+  f.qrReply = () => ({ status: "scaned" });
+  await f.control("login", { account: accountId });
+  const removed = JSON.parse(await cli["wechat:logout"].run({ args: ["--account", accountId, "--discard-pending"] }));
+  assert.deepEqual(removed.accounts.map((a) => a.key), [other.key]);
+  assert.equal(removed.login.status, "cancelled");
+  assert.equal(removed.login.qrUrl, null);
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+  await assert.rejects(readFile(join(f.privateHome, "accounts", f.saved.key, "state.json")), { code: "ENOENT" });
+  assert.equal(await readFile(otherPath, "utf8"), "keep this account's media");
+});
