@@ -1,0 +1,94 @@
+name: Publish WeChat v0.1.5
+
+on:
+  push:
+    branches: [release/v0.1.5-publish]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'ZhXiQi/botmux-plugin-wechat' && github.ref == 'refs/heads/release/v0.1.5-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ZhXiQi/botmux-plugin-wechat
+      RELEASE_TAG: v0.1.5
+      RELEASE_COMMIT: c74bb198bfe4ad2c394d12fe132eec161f7b7f35
+      RELEASE_ASSET: zhxiqi-botmux-plugin-wechat-0.1.5.tgz
+      RELEASE_ASSET_SHA256: 70ca85c2ed2f0a2b2cd57a2f97489fbed2b3cac4b49de4b36bff99bf98af10c4
+    steps:
+      - name: Pack and verify the tagged source
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          source_dir="$RUNNER_TEMP/tag-source"
+          output_dir="$RUNNER_TEMP/release"
+          mkdir -p "$source_dir" "$output_dir"
+          git -C "$source_dir" init --quiet
+          git -C "$source_dir" fetch --no-tags --depth=1 \
+            "https://github.com/$GH_REPO.git" "refs/tags/$RELEASE_TAG"
+          test "$(git -C "$source_dir" rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_COMMIT"
+          git -C "$source_dir" archive "$RELEASE_COMMIT" | tar -x -C "$source_dir"
+          cd "$source_dir"
+          npm pack --offline --ignore-scripts --json --pack-destination "$output_dir" > "$output_dir/pack.json"
+          python3 - "$output_dir" <<'PY'
+          import base64, hashlib, json, os, sys, tarfile
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          item, = json.loads((out / "pack.json").read_text())
+          name = os.environ["RELEASE_ASSET"]
+          version = os.environ["RELEASE_TAG"].removeprefix("v")
+          assert (item["name"], item["version"], item["filename"]) == ("@zhxiqi/botmux-plugin-wechat", version, name)
+          assert json.loads(Path("dist/package.json").read_text())["version"] == version
+          archive = out / name
+          payload = archive.read_bytes()
+          assert hashlib.sha256(payload).hexdigest() == os.environ["RELEASE_ASSET_SHA256"]
+          sri = "sha512-" + base64.b64encode(hashlib.sha512(payload).digest()).decode()
+          assert sri == item["integrity"]
+          expected = {"README.md", "LICENSE", "package.json"} | {
+              str(path) for path in Path("dist").rglob("*") if path.is_file()
+          }
+          with tarfile.open(archive, "r:gz") as tgz:
+              entries = tgz.getmembers()
+              assert len(entries) == len(expected) == 14
+              assert {entry.name for entry in entries} == {"package/" + path for path in expected}
+              for entry in entries:
+                  assert entry.isfile()
+                  assert tgz.extractfile(entry).read() == Path(entry.name.removeprefix("package/")).read_bytes()
+          (out / (name + ".sha512")).write_text(sri + "\n")
+          PY
+      - name: Verify uploaded assets and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+        run: |
+          set -euo pipefail
+          output_dir="$RUNNER_TEMP/release"
+          readback_dir="$RUNNER_TEMP/release-readback"
+          mkdir -p "$readback_dir"
+          cat > "$output_dir/notes.md" <<'NOTES'
+          ## What's changed
+
+          - Fix a failure mode where disabling an account returned a storage error after `account.json` had already been renamed. Re-enabling now restores both polling and delivery of saved jobs without waiting for new inbound messages.
+          - Invalidate the old runner when a failed write visibly disables or rebinds the account. A delayed poll cannot change the cursor after a quick re-enable, and a late acknowledgment for an already-sent reply is still recorded.
+          - Keep reporting the original storage error rather than claiming the failed write was durable.
+
+          **Upgrading from v0.1.4:** Already cut-over accounts do not need to run cutover again. For upgrades from v0.1.2 or downgrades to it, follow the [migration and rollback instructions](https://github.com/ZhXiQi/botmux-plugin-wechat/blob/v0.1.5/README.md#upgrading-from-or-rolling-back-to-v012).
+
+          **Validation:** 62/62 tests passed on Node.js 22 and Bun 1.4.4, including both post-rename failure regressions. Live WeChat-side deduplication, `-14`, and the full CDN matrix were not tested.
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$GH_REPO" --verify-tag \
+            --draft --title "$RELEASE_TAG" --notes-file "$output_dir/notes.md" \
+            "$output_dir/$RELEASE_ASSET" "$output_dir/$RELEASE_ASSET.sha512"
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir "$readback_dir" \
+            --pattern "$RELEASE_ASSET" --pattern "$RELEASE_ASSET.sha512"
+          cmp "$output_dir/$RELEASE_ASSET" "$readback_dir/$RELEASE_ASSET"
+          cmp "$output_dir/$RELEASE_ASSET.sha512" "$readback_dir/$RELEASE_ASSET.sha512"
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets
