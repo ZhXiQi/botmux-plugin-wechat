@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { saveWechatMedia } from "../dist/core/media.js";
-import { sendText } from "../dist/core/protocol.js";
+import { getUpdates, readBoundedText, sendText } from "../dist/core/protocol.js";
 
 test("iLink send requires an explicit numeric success and honors conflicting failure codes", async (t) => {
   let body;
@@ -26,6 +26,38 @@ test("iLink send requires an explicit numeric success and honors conflicting fai
   await send();
   assert.ok(mock.mock.calls.every(({ arguments: [, init] }) =>
     init.redirect === "error" && JSON.parse(init.body).msg.client_id === "original-id"));
+});
+
+test("an idle long-poll timeout is not recorded as a backend response and -14 takes precedence", async (t) => {
+  const input = { baseUrl: "http://127.0.0.1:1", token: "mock", getUpdatesBuf: "saved", timeoutMs: 5 };
+  const fetch = t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+    signal.throwIfAborted();
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  });
+  assert.equal(await getUpdates(input), null);
+  fetch.mock.mockImplementation(async () => new Response('{"ret":5,"errcode":-14}'));
+  await assert.rejects(getUpdates(input), { message: "ilink_getupdates_err_-14" });
+});
+
+test("bounded text reads account for split UTF-8 and stop oversized streams", async () => {
+  const utf8 = new TextEncoder().encode("回");
+  const ok = new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(utf8.slice(0, 1));
+      c.enqueue(utf8.slice(1));
+      c.close();
+    },
+  }));
+  assert.equal(await readBoundedText(ok, 3, "limit"), "回");
+  let pulls = 0;
+  let cancelled = false;
+  const oversized = new Response(new ReadableStream({
+    pull(c) { pulls++; c.enqueue(new Uint8Array(4)); },
+    cancel() { cancelled = true; },
+  }), { headers: { "Content-Length": "1" } });
+  await assert.rejects(readBoundedText(oversized, 7, "limit"), { message: "limit" });
+  assert.ok(pulls <= 3);
+  assert.equal(cancelled, true);
 });
 
 const media = [{ type: "file", cdn: { encrypt_query_param: "mock" }, fileName: "mock.txt" }];
@@ -101,4 +133,18 @@ test("media caps the streamed bytes without trusting Content-Length and cancels 
     assert.ok(pulls <= limit, `read too far into oversized response: ${pulls}`);
     assert.deepEqual(await readdir(dest), []);
   }
+});
+
+test("media with an invalid or missing encryption key is not passed on as a plaintext file", async (t) => {
+  const dest = await mediaDirectory(t);
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("plain fixture"));
+  const result = await saveWechatMedia([
+    { ...media[0], cdn: { ...media[0].cdn, aes_key: "not-a-key" } },
+    { ...media[0], cdn: { ...media[0].cdn, encrypt_type: 1 } },
+    media[0],
+  ], dest);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(result.failed, 2);
+  assert.equal(result.attachments.length, 1);
+  assert.equal(await readFile(result.attachments[0].path, "utf8"), "plain fixture");
 });

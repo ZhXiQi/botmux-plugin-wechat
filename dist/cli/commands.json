@@ -11,7 +11,7 @@
     },
     {
       "name": "wechat:verify",
-      "description": "输入手机微信显示的数字配对码：wechat:verify <code>"
+      "description": "输入手机微信显示的数字配对码：wechat:verify <code> [--challenge <challengeId>]"
     },
     {
       "name": "wechat:configure",

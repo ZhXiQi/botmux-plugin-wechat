@@ -26,6 +26,8 @@ import {
   scanAccounts,
   secureDir,
   setRollbackPrepared,
+  syncAccountStateDirectory,
+  syncPrivateDirectory,
   writePrivate,
 } from "../core/store.js";
 import {
@@ -37,6 +39,7 @@ import {
   ilinkBaseUrl,
   normalizeWechatMessage,
   qrRedirectBase,
+  readBoundedText,
   sendText,
 } from "../core/protocol.js";
 import { saveWechatMedia } from "../core/media.js";
@@ -47,11 +50,15 @@ const PLUGIN_HOME = process.env.BOTMUX_PLUGIN_HOME || join(process.env.HOME || "
 const PRIVATE_HOME = join(PLUGIN_HOME, "private");
 const CONTROL_TOKEN = randomBytes(32).toString("hex");
 const MAX_SEND_ATTEMPTS = 8;
+const MAX_ADMISSION_ATTEMPTS = 8;
 const MAX_RECEIPT_MISSES = 8;
 const MAX_PARALLEL_CHATS = 8;
 const INBOX_HIGH_WATER_MARK = 1000;
+const POLL_MIN_INTERVAL_MS = 500;
 const RESULT_POLL_MS = 1500;
 const RESULT_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_CONTROL_BYTES = 1024 * 1024;
+const MAX_CORE_RESPONSE_BYTES = 8 * 1024 * 1024;
 const QR_LIFETIME_MS = 5 * 60 * 1000;
 const MAX_QR_CODES = 3;
 const MAX_QR_REDIRECTS = 3;
@@ -104,8 +111,12 @@ function mediaInstruction(media) {
 }
 
 async function callBotmux(apiUrl, endpoint, options = {}, signal) {
+  let base;
+  try { base = new URL(apiUrl); } catch { throw new Error("invalid_botmux_api_url"); }
+  if (!["http:", "https:"].includes(base.protocol) || !["127.0.0.1", "[::1]", "localhost"].includes(base.hostname)
+    || base.username || base.password || base.search || base.hash) throw new Error("invalid_botmux_api_url");
   const token = dashboardToken();
-  const res = await fetch(`${apiUrl}${endpoint}`, {
+  const res = await fetch(`${base.href.replace(/\/+$/, "")}${endpoint}`, {
     ...options,
     redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
@@ -115,7 +126,7 @@ async function callBotmux(apiUrl, endpoint, options = {}, signal) {
       ...(options.headers || {}),
     },
   });
-  const text = await res.text();
+  const text = await readBoundedText(res, MAX_CORE_RESPONSE_BYTES, "botmux_response_too_large");
   let data;
   try { data = JSON.parse(text); } catch {
     throw Object.assign(new Error(`botmux_invalid_json_${res.status}`), { status: res.status });
@@ -141,14 +152,17 @@ function isSessionExpiredError(err) {
   return /^ilink_(?:getupdates|send)_(?:ret|err)_-14$/.test(msg);
 }
 
-function pauseAccountOnExpired(acctKey, reason, signal) {
+function pauseAccountOnExpired(acctKey, reason, signal, jobId) {
   const acct = activeAccount(acctKey, signal);
   if (!acct) return;
   acct.enabled = false;
   acct.pausedByExpiry = true;
-  saveAccount(PRIVATE_HOME, acct);
+  // Stop first, even if a storage fault prevents saving the pause.
   stopRunner(acctKey);
+  saveAccount(PRIVATE_HOME, acct);
   const st = loadAccountState(PRIVATE_HOME, acctKey);
+  const sending = jobId && st.pending.find((j) => j.id === jobId && j.status === "sending");
+  if (sending) delete sending.sendInFlight;
   st.lastError = reason;
   saveAccountState(PRIVATE_HOME, acctKey, st);
   log("account_paused", { accountKey: acctKey, reason });
@@ -158,12 +172,21 @@ const runners = new Map();
 const workingByAccount = new Map();
 let activeLogin = null;
 let rollbackPrepared = false;
+let rollbackDurable = false;
 let rollbackMayHaveRun = false;
 
+function sameRunnerBinding(acct, runner) {
+  return ["token", "loggedInAt", "botId", "ownerUserId", "baseUrl", "apiUrl"]
+    .every((key) => acct[key] === runner.account[key]);
+}
+
 function activeAccount(acctKey, signal) {
-  if (signal.aborted || runners.get(acctKey)?.ac.signal !== signal) return null;
+  const runner = runners.get(acctKey);
+  if (signal.aborted || runner?.ac.signal !== signal) return null;
   const acct = loadAccount(PRIVATE_HOME, acctKey);
-  return acct?.enabled && acct.token && acct.botId ? acct : null;
+  // A config/renewal write can become visible before a failed directory sync
+  // skips reconciliation. Don't commit a buffered poll for the old binding.
+  return acct?.enabled && sameRunnerBinding(acct, runner) ? acct : null;
 }
 
 function stopRunner(acctKey) {
@@ -209,6 +232,14 @@ function holdPendingJob(st, job, reason) {
   return true;
 }
 
+function holdForRecovery(acctKey, job, reason) {
+  const st = loadAccountState(PRIVATE_HOME, acctKey);
+  if (!holdPendingJob(st, job, reason)) return false;
+  saveAccountState(PRIVATE_HOME, acctKey, st);
+  log("job_held", { accountKey: acctKey, phase: job.status, error: reason });
+  return true;
+}
+
 function taskSummary(job) {
   return {
     id: job.id,
@@ -250,15 +281,39 @@ function discardSharedRoutes(acctKey) {
   log("shared_routes_discarded", { accountKey: acctKey, sessions: shared.size });
 }
 
+function admissionNeedsOperator(err) {
+  const { status, code } = err ?? {};
+  // Core also uses bot_not_found with 503 while a daemon is not yet bound.
+  // Do not treat a temporary failure, generic proxy 404, or timeout as
+  // proof that Core never ran the turn.
+  return (code === "bot_not_found" && [400, 404].includes(status))
+    || (code === "session_not_found" && status === 404)
+    || status === 401 || status === 403
+    || err?.message === "invalid_botmux_api_url" || err?.message === "invalid_admission_request";
+}
+
+function resultWaitDeadline(job, now) {
+  return job.resultWaitUntil ?? ((job.createdAt ?? now) + RESULT_TIMEOUT_MS);
+}
+
+function admissionRequestRejected(err) {
+  return err?.status === 413 || (
+    [200, 400, 409].includes(err?.status) && ["idempotency_conflict", "bad_request", "bad_json", "target_required"].includes(err.code)
+  );
+}
+
 function recordJobFailure(acctKey, job, err) {
-  const attempts = Math.min((job.attempts || 0) + 1, MAX_SEND_ATTEMPTS);
+  const admitting = job.status === "admitting";
+  const running = job.status === "running";
+  const now = Date.now();
+  const attempts = Math.min((job.attempts || 0) + 1, admitting ? MAX_ADMISSION_ATTEMPTS : MAX_SEND_ATTEMPTS);
   const error = String(err?.message || err);
   const sending = job.status === "sending";
   const permanentSendError = [400, 413, 415, 422].includes(err?.status);
   const deliveryUncertain = sending && (job.deliveryUncertain || (
     !err?.deliveryRejected && (!err?.status || err.status >= 500 || [408, 409].includes(err.status))
   ));
-  const missingReceipt = job.status === "running" && (
+  const missingReceipt = running && (
     err?.code === "botmux_result_not_found"
     || (err?.status === 404 && ["unknown_session", "session_not_found"].includes(err.code))
     || (err?.status === 400 && err.code === "bad_request" && err.triggerId === job.triggerId)
@@ -270,21 +325,21 @@ function recordJobFailure(acctKey, job, err) {
     log("job_failed", { accountKey: acctKey, phase: job.status, error });
     return;
   }
-  if (atSendLimit || misses >= MAX_RECEIPT_MISSES) {
-    const st = loadAccountState(PRIVATE_HOME, acctKey);
-    const held = { ...job, attempts, deliveryUncertain, missingAttempts: misses };
-    delete held.sendInFlight;
-    if (holdPendingJob(st, held, error)) {
-      saveAccountState(PRIVATE_HOME, acctKey, st);
-      log("job_held", { accountKey: acctKey, phase: job.status, error });
-      return;
-    }
-    // Never evict an unconfirmed turn or delivery when quarantine is full.
-  }
-  if (job.status === "admitting"
-    && (["idempotency_conflict", "bad_request", "bad_json", "target_required"].includes(err?.code) || err?.status === 413)) {
+  const requestRejected = admitting && admissionRequestRejected(err);
+  // A rejection of the replay says nothing about a previous attempt. A
+  // conflict can also mean an older copy already submitted the same key.
+  if (requestRejected && err.firstAdmissionAttempt && err.status !== 409 && err.code !== "idempotency_conflict") {
     queueReply(acctKey, job, TURN_FAILED_NOTICE, error);
     return;
+  }
+  const atAdmissionLimit = admitting && (requestRejected || admissionNeedsOperator(err) || attempts >= MAX_ADMISSION_ATTEMPTS);
+  const resultDeadline = running ? resultWaitDeadline(job, now) : undefined;
+  const atResultLimit = running && (now >= resultDeadline || [401, 403].includes(err?.status) || err?.message === "invalid_botmux_api_url");
+  if (atSendLimit || atAdmissionLimit || atResultLimit || misses >= MAX_RECEIPT_MISSES) {
+    const held = { ...job, attempts, deliveryUncertain, missingAttempts: misses };
+    delete held.sendInFlight;
+    if (holdForRecovery(acctKey, held, error)) return;
+    // Never evict an unconfirmed turn or delivery when quarantine is full.
   }
   // A lost admission response or an unavailable result is not a verdict on the
   // turn. Keep the request/receipt and retry on the same per-sender lane.
@@ -294,7 +349,8 @@ function recordJobFailure(acctKey, job, err) {
     delete j.sendInFlight;
     if (misses) j.missingAttempts = misses;
     else delete j.missingAttempts;
-    j.nextAttemptAt = Date.now() + Math.min(1000 * (2 ** (attempts - 1)), 60000);
+    if (running) j.resultWaitUntil = resultDeadline;
+    j.nextAttemptAt = now + Math.min(1000 * (2 ** (attempts - 1)), 60000);
     j.lastError = error;
   });
 }
@@ -314,14 +370,18 @@ function queueReply(acctKey, job, answer, terminalError) {
     if (terminalError) j.terminalError = terminalError;
     delete j.lastError;
     delete j.missingAttempts;
+    delete j.resultWaitUntil;
     delete j.admissionAttempted;
     delete j.request;
   });
 }
 
-function confirmSentChunk(acctKey, acct, job, idx) {
+function confirmSentChunk(acctKey, runner, acct, job, idx) {
+  // Pause, rebind and renewal share the old in-flight lane. Logout retires
+  // it so an ACK for the removed account cannot settle a new enrollment.
+  if (workingByAccount.get(acctKey) !== runner.working) return;
   const current = loadAccount(PRIVATE_HOME, acctKey);
-  if (!current || ["token", "loggedInAt", "botId", "ownerUserId"].some((k) => current[k] !== acct[k])) return;
+  if (!current || current.ownerUserId !== acct.ownerUserId) return;
   const st = loadAccountState(PRIVATE_HOME, acctKey);
   const latest = st.pending.find((j) => j.id === job.id && j.status === "sending");
   const chunk = latest?.chunks?.[idx];
@@ -343,7 +403,8 @@ function confirmSentChunk(acctKey, acct, job, idx) {
   if (finished) log("replied", { account: acct.accountId, sender: job.senderId, chunks: latest.chunks.length });
 }
 
-async function handlePendingStep(acctKey, job, signal) {
+async function handlePendingStep(acctKey, job, runner) {
+  const signal = runner.ac.signal;
   const acct = activeAccount(acctKey, signal);
   if (!acct) return;
   // Authorizations are evaluated at admission, not just when the batch was read.
@@ -373,12 +434,22 @@ async function handlePendingStep(acctKey, job, signal) {
       signal
     );
     if (!activeAccount(acctKey, signal)) return;
-    if (res?.triggerId && res.triggerId !== job.triggerId) throw new Error("invalid_result_receipt");
-    if (res.state === "running" && Date.now() < job.createdAt + RESULT_TIMEOUT_MS) {
+    if ([res?.target?.sessionId, res?.async?.sessionId].some((sid) => sid !== undefined && sid !== job.sessionId)
+      || (res?.triggerId !== undefined && res.triggerId !== job.triggerId)) throw new Error("invalid_result_receipt");
+    if (res?.state === "running") {
+      const now = Date.now();
+      const expiresAt = resultWaitDeadline(job, now);
+      const expired = now >= expiresAt;
+      const reason = "core_result_wait_timeout";
+      if (expired && holdForRecovery(acctKey, job, reason)) return;
       updatePendingJob(acctKey, job.id, (j) => {
         j.attempts = 0;
-        j.nextAttemptAt = Date.now() + RESULT_POLL_MS;
-        delete j.lastError;
+        j.resultWaitUntil = expiresAt;
+        // If the held queue is full, keep the receipt pending and recheck
+        // without sending a fake terminal reply or busy polling.
+        j.nextAttemptAt = now + (expired ? 60000 : RESULT_POLL_MS);
+        if (expired) j.lastError = reason;
+        else delete j.lastError;
         delete j.missingAttempts;
       });
       return;
@@ -386,21 +457,19 @@ async function handlePendingStep(acctKey, job, signal) {
 
     let answer;
     let failure;
-    if (res.state === "completed") {
+    if (res?.state === "completed") {
       answer = typeof res.output?.content === "string"
         ? res.output.content
         : (typeof res.output === "string" ? res.output : (typeof res.text === "string" ? res.text : ""));
-    } else if (res.state === "running") {
-      answer = "本轮任务仍在后台运行（已超过 10 分钟等待上限），请在 Botmux 控制台查看完整进度与结果。";
-    } else if (res.state === "interrupted") {
+    } else if (res?.state === "interrupted") {
       answer = "本轮任务已取消。";
-    } else if (res.state === "failed") {
+    } else if (res?.state === "failed") {
       answer = TURN_FAILED_NOTICE;
       failure = res.errorCode || "core_turn_failed";
     } else {
       // not_found can mean that a restarting Core hasn't recovered the receipt
       // yet. Do not replace the actual result with a fabricated failure.
-      if (res.state === "not_found") {
+      if (res?.state === "not_found") {
         throw Object.assign(new Error("botmux_result_not_found"), { code: "botmux_result_not_found" });
       }
       throw new Error("invalid_result_state");
@@ -431,7 +500,7 @@ async function handlePendingStep(acctKey, job, signal) {
         clientId: chunk.clientId,
         signal,
       });
-      confirmSentChunk(acctKey, acct, job, idx);
+      confirmSentChunk(acctKey, runner, acct, job, idx);
       return;
     }
 
@@ -494,6 +563,13 @@ async function prepareAdmission(acctKey, acct, job, signal) {
 }
 
 async function admitPendingJob(acctKey, job, apiUrl, signal) {
+  let request;
+  try { request = JSON.parse(job.request); } catch { throw new Error("invalid_admission_request"); }
+  const { sessionId: expectedSession } = request?.target ?? {};
+  const key = request?.options?.[expectedSession ? "turnIdempotencyKey" : "idempotencyKey"];
+  if (request?.target?.kind !== "turn" || request.target.botId !== job.botId
+    || (expectedSession !== undefined && (typeof expectedSession !== "string" || !expectedSession))
+    || typeof key !== "string" || !key) throw new Error("invalid_admission_request");
   // Only a never-attempted admission may fall back to a different session.
   // An older journal without this marker could already have been submitted.
   const canFallBack = job.admissionAttempted === false && !job.recoveryOnly;
@@ -503,23 +579,26 @@ async function admitPendingJob(acctKey, job, apiUrl, signal) {
     result = await callBotmux(apiUrl, "/api/trigger", { method: "POST", body: job.request }, signal);
   } catch (err) {
     if (!activeAccount(acctKey, signal)) return;
-    if (err.status !== 404 || err.code !== "session_not_found" || !canFallBack) throw err;
-    const request = JSON.parse(job.request);
-    const { sessionId } = request.target;
-    if (!sessionId) throw err;
+    if (err.status !== 404 || err.code !== "session_not_found" || !canFallBack) {
+      if (canFallBack && admissionRequestRejected(err)) err.firstAdmissionAttempt = true;
+      throw err;
+    }
+    if (!expectedSession) throw err;
     // Only an explicit stale-session rejection lets us switch to a fresh turn.
     // Persist that fallback before any attempt to submit it, too.
     delete request.target.sessionId;
     request.options.idempotencyKey = request.options.turnIdempotencyKey;
     delete request.options.turnIdempotencyKey;
     updatePendingJob(acctKey, job.id, (j, st) => {
-      if (st.routes[j.routeKey] === sessionId) delete st.routes[j.routeKey];
+      if (st.routes[j.routeKey] === expectedSession) delete st.routes[j.routeKey];
       j.request = JSON.stringify(request);
       j.admissionAttempted = false;
     });
     return;
   }
   if (!activeAccount(acctKey, signal)) return;
+  if (expectedSession && [result?.target?.sessionId, result?.async?.sessionId]
+    .some((sid) => sid !== undefined && sid !== expectedSession)) throw new Error("invalid_admission_receipt");
   if (result?.state === "failed") {
     // Core can report a durable failed turn in a successful HTTP response.
     // Notify the sender without replaying the turn or binding a failed session.
@@ -529,9 +608,14 @@ async function admitPendingJob(acctKey, job, apiUrl, signal) {
   // A 200 result without both IDs still leaves the exact request available for replay.
   const sid = result?.target?.sessionId ?? result?.async?.sessionId;
   const tid = result?.triggerId;
-  if (typeof sid !== "string" || !sid || typeof tid !== "string" || !tid) throw new Error("invalid_trigger_response");
+  if (result?.ok !== true || typeof sid !== "string" || !sid || typeof tid !== "string" || !tid
+    || (result?.async?.sessionId !== undefined && result.async.sessionId !== sid)) throw new Error("invalid_trigger_response");
+  // The exact journaled request contains the route used at preparation time,
+  // including no session for a fresh admission. A held job can be replayed
+  // after another turn has advanced that route. Recover its own receipt
+  // regardless, but only replace the route if it still matches the snapshot.
   updatePendingJob(acctKey, job.id, (j, st) => {
-    st.routes[j.routeKey] = sid;
+    if (st.routes[j.routeKey] === expectedSession) st.routes[j.routeKey] = sid;
     j.status = "running";
     j.sessionId = sid;
     j.triggerId = tid;
@@ -544,8 +628,9 @@ async function admitPendingJob(acctKey, job, apiUrl, signal) {
   });
 }
 
-function stageBatch(acct, resp) {
+function stageBatch(acct, resp, runner) {
   const st = loadAccountState(PRIVATE_HOME, acct.key);
+  let changed = st.lastError !== null;
   const knownIds = new Set([...st.dedupeIds, ...(st.legacyHandledIds || []), ...[...st.pending, ...st.held].map((j) => j.id)]);
   for (const raw of resp.msgs ?? []) {
     let msg;
@@ -556,6 +641,7 @@ function stageBatch(acct, resp) {
       // Keep a bounded diagnostic without writing untrusted payloads or CDN tokens.
       st.rejected.push({ reason: err.message, at: Date.now() });
       if (st.rejected.length > MAX_INBOUND_REJECTIONS) st.rejected.shift();
+      changed = true;
       continue;
     }
     if (!msg || (msg.toUserId && msg.toUserId !== acct.accountId) || !isAllowed(acct, msg.senderId)) continue;
@@ -563,6 +649,7 @@ function stageBatch(acct, resp) {
     const id = `${msg.senderId}:${msg.messageId}`;
     if (knownIds.has(id)) continue;
     knownIds.add(id);
+    changed = true;
     st.pending.push({
       id,
       status: "received",
@@ -573,20 +660,25 @@ function stageBatch(acct, resp) {
   }
 
   // Never acknowledge a cursor separately from the messages it covers.
-  if (typeof resp.get_updates_buf === "string" && resp.get_updates_buf) st.cursor = resp.get_updates_buf;
-  st.lastPollAt = Date.now();
+  if (resp.get_updates_buf && resp.get_updates_buf !== st.cursor) {
+    st.cursor = resp.get_updates_buf;
+    changed = true;
+  }
+  runner.lastPollAt = Date.now();
+  if (!changed) return false;
+  st.lastPollAt = runner.lastPollAt;
   st.lastError = null;
   saveAccountState(PRIVATE_HOME, acct.key, st);
+  return true;
 }
 
 function dispatchPending(acctKey, job, runner) {
   const signal = runner.ac.signal;
   runner.working.add(job.senderId);
-  handlePendingStep(acctKey, job, signal).catch((err) => {
+  handlePendingStep(acctKey, job, runner).catch((err) => {
     if (!activeAccount(acctKey, signal)) return;
     if (isSessionExpiredError(err)) {
-      updatePendingJob(acctKey, job.id, (j) => { delete j.sendInFlight; });
-      pauseAccountOnExpired(acctKey, err.message, signal);
+      pauseAccountOnExpired(acctKey, err.message, signal, job.id);
     } else {
       const current = loadAccountState(PRIVATE_HOME, acctKey).pending.find((j) => j.id === job.id);
       if (current) recordJobFailure(acctKey, current, err);
@@ -598,8 +690,10 @@ function dispatchPending(acctKey, job, runner) {
   }).finally(() => {
     runner.working.delete(job.senderId);
     const current = runners.get(acctKey);
-    if (!current && runner.working.size === 0) workingByAccount.delete(acctKey);
-    current?.wake();
+    if (workingByAccount.get(acctKey) === runner.working) {
+      if (!current && runner.working.size === 0) workingByAccount.delete(acctKey);
+      current?.wake();
+    }
   });
 }
 
@@ -645,10 +739,6 @@ async function runAccountLoop(acctKey, runner) {
   const signal = runner.ac.signal;
   const initial = activeAccount(acctKey, signal);
   if (!initial) return;
-  if (loadAccountState(PRIVATE_HOME, acctKey).inboxVersion !== INBOX_VERSION) {
-    log("receive_needs_cutover", { accountKey: acctKey });
-    return;
-  }
   log("account_loop_started", { account: initial.accountId, botId: initial.botId });
   for (let acct; (acct = activeAccount(acctKey, signal));) {
     try {
@@ -658,6 +748,7 @@ async function runAccountLoop(acctKey, runner) {
         await delay(1000, undefined, { signal });
         continue;
       }
+      const pollStartedAt = performance.now();
       const resp = await getUpdates({
         baseUrl: acct.baseUrl || DEFAULT_ILINK_BASE_URL,
         token: acct.token,
@@ -668,8 +759,9 @@ async function runAccountLoop(acctKey, runner) {
 
       const current = activeAccount(acctKey, signal);
       if (!current) break;
-      stageBatch(current, resp);
-      runner.wake();
+      if (resp && stageBatch(current, resp, runner)) runner.wake();
+      const wait = POLL_MIN_INTERVAL_MS - (performance.now() - pollStartedAt);
+      if (wait > 0) await delay(wait, undefined, { signal });
     } catch (err) {
       if (!activeAccount(acctKey, signal)) break;
       const errMsg = String(err?.message || err);
@@ -680,6 +772,9 @@ async function runAccountLoop(acctKey, runner) {
       const st = loadAccountState(PRIVATE_HOME, acctKey);
       st.lastError = errMsg;
       saveAccountState(PRIVATE_HOME, acctKey, st);
+      // A batch can be visible after rename even if directory sync failed.
+      // This save made that batch durable; wake delivery before polling again.
+      runner.wake();
       log("poll_error", { account: acct.accountId, error: errMsg });
       await delay(3000, undefined, { signal }).catch((error) => {
         if (error.name !== "AbortError") throw error;
@@ -689,32 +784,56 @@ async function runAccountLoop(acctKey, runner) {
   log("account_loop_stopped", { accountKey: acctKey });
 }
 
+function runnerError(acctKey, runner, err) {
+  if (runners.get(acctKey) !== runner) return;
+  stopRunner(acctKey);
+  log("runner_error", { accountKey: acctKey, error: String(err?.message || err) });
+}
+
+function ensureReceiver(acctKey, runner, syncedInbox) {
+  if (runner.receiving || !activeAccount(acctKey, runner.ac.signal)) return;
+  if (loadAccountState(PRIVATE_HOME, acctKey).inboxVersion !== INBOX_VERSION) return;
+  // Reading the marker does not prove that its rename survived a sync error.
+  // Cover starts from configure, renewal and service restart as well as cutover.
+  if (!syncedInbox) syncAccountStateDirectory(PRIVATE_HOME, acctKey);
+  runner.receiving = true;
+  runAccountLoop(acctKey, runner).catch((err) => runnerError(acctKey, runner, err))
+    .finally(() => { runner.receiving = false; });
+}
+
 function startRunner(acct) {
-  const { key, token, loggedInAt, botId } = acct;
+  const { key } = acct;
   const working = workingByAccount.get(key) || new Set();
   workingByAccount.set(key, working);
-  const runner = { ac: new AbortController(), token, loggedInAt, botId, wake: () => {}, working };
+  const runner = { account: acct, ac: new AbortController(), receiving: false, wake: () => {}, working };
   runners.set(key, runner);
-  const onError = (err) => {
-    if (runners.get(key) !== runner) return;
+  runDeliveryLoop(key, runner).catch((err) => runnerError(key, runner, err));
+  return runner;
+}
+
+function reconcileAccountRunner(acct, { syncedInbox = false } = {}) {
+  const { key } = acct;
+  if (rollbackPrepared || !acct.enabled || !acct.token || !acct.botId) {
     stopRunner(key);
-    log("runner_error", { accountKey: key, error: String(err?.message || err) });
-  };
-  runDeliveryLoop(key, runner).catch(onError);
-  runAccountLoop(key, runner).catch(onError);
+    return;
+  }
+  const existing = runners.get(key);
+  if (existing && !sameRunnerBinding(acct, existing)) {
+    stopRunner(key);
+  }
+  ensureReceiver(key, runners.get(key) ?? startRunner(acct), syncedInbox);
 }
 
 function reconcileRunners() {
   if (rollbackPrepared) return;
   const desired = new Set();
   for (const acct of listAccounts(PRIVATE_HOME)) {
-    if (!acct.enabled || !acct.token || !acct.botId) continue;
     desired.add(acct.key);
-    const existing = runners.get(acct.key);
-    if (existing && (existing.token !== acct.token || existing.loggedInAt !== acct.loggedInAt || existing.botId !== acct.botId)) {
-      stopRunner(acct.key);
+    try { reconcileAccountRunner(acct); }
+    catch (err) {
+      const runner = runners.get(acct.key);
+      if (runner) runnerError(acct.key, runner, err);
     }
-    if (!runners.has(acct.key)) startRunner(acct);
   }
   for (const key of runners.keys()) if (!desired.has(key)) stopRunner(key);
 }
@@ -723,6 +842,7 @@ function finishQrLogin(login, status, error = null) {
   login.status = status;
   login.error = error;
   login.qrcode = login.qrUrl = login.qrDataUrl = null;
+  login.challengeId = null;
   login.verifyCode = "";
   login.verifying = false;
   clearTimeout(login.timer);
@@ -753,6 +873,7 @@ async function refreshQr(login) {
     throw new Error("qr_fetch_failed");
   }
   login.qrcode = qr.qrcode;
+  login.challengeId = randomBytes(16).toString("hex");
   login.qrUrl = qr.qrcode_img_content;
   login.qrDataUrl = null;
   try { login.qrDataUrl = renderQrSvgDataUrl(login.qrUrl); } catch {}
@@ -864,6 +985,7 @@ function publicLogin(login) {
     qrUrl: login.qrUrl,
     qrDataUrl: login.qrDataUrl,
     expiresAt: login.expiresAt,
+    challengeId: login.challengeId ?? null,
     accountId: login.accountId,
     error: login.error,
     verifying: login.verifying || Boolean(login.verifyCode),
@@ -914,11 +1036,28 @@ function authOk(req) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+class ControlRequestError extends Error {
+  constructor(status, code) {
+    super(code);
+    this.status = status;
+  }
+}
+
 async function readBody(req) {
+  if (Number(req.headers["content-length"]) > MAX_CONTROL_BYTES) throw new ControlRequestError(413, "control_body_too_large");
   const chunks = [];
-  for await (const c of req) chunks.push(c);
+  let size = 0;
+  for await (const c of req.iterator({ destroyOnReturn: false })) {
+    size += c.length;
+    if (size > MAX_CONTROL_BYTES) throw new ControlRequestError(413, "control_body_too_large");
+    chunks.push(c);
+  }
   if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  let body;
+  try { body = JSON.parse(Buffer.concat(chunks, size).toString("utf8")); }
+  catch { throw new ControlRequestError(400, "invalid_control_json"); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new ControlRequestError(400, "invalid_control_body");
+  return body;
 }
 
 function sendJson(res, code, data) {
@@ -931,10 +1070,18 @@ function redactedStatus() {
   return {
     ok: true,
     accounts: [
-      ...accounts.map((a) => accountStatus(PRIVATE_HOME, a, runners.has(a.key))),
+      ...accounts.map((a) => {
+        const runner = runners.get(a.key);
+        return accountStatus(PRIVATE_HOME, a, {
+          running: Boolean(a.enabled && runner && sameRunnerBinding(a, runner)),
+          receiving: runner?.receiving,
+          lastPollAt: runner?.lastPollAt,
+        });
+      }),
       ...unavailable,
     ],
     rollbackPrepared,
+    rollbackDurable,
     login: publicLogin(activeLogin),
   };
 }
@@ -942,8 +1089,16 @@ function redactedStatus() {
 export function createServer() {
   secureDir(PRIVATE_HOME);
   rollbackPrepared = isRollbackPrepared(PRIVATE_HOME);
+  rollbackDurable = false;
+  if (rollbackPrepared) {
+    try {
+      syncPrivateDirectory(PRIVATE_HOME);
+      rollbackDurable = true;
+    } catch (err) {
+      log("rollback_sync_error", { error: String(err?.message || err) });
+    }
+  }
   rollbackMayHaveRun = rollbackPrepared;
-  writePrivate(join(PRIVATE_HOME, "control.json"), { port: PORT, token: CONTROL_TOKEN });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -968,12 +1123,14 @@ export function createServer() {
           if (pending.length) {
             return sendJson(res, 409, { error: "rollback_pending_jobs", accounts: pending.map((a) => a.key) });
           }
-          if (rollbackPrepared) return sendJson(res, 200, redactedStatus());
           // Inspection and freeze are synchronous: no poller can stage a batch
-          // between them. Persist the freeze so a plugin restart stays stopped.
-          setRollbackPrepared(PRIVATE_HOME, true);
+          // between them. On I/O failure stay frozen, but only confirm prepare
+          // after a durable write. A retry also syncs a half-written marker.
           rollbackPrepared = true;
+          rollbackDurable = false;
           stopRunners();
+          setRollbackPrepared(PRIVATE_HOME, true);
+          rollbackDurable = true;
         } else if (body.action === "cancel") {
           // v0.1.2 cannot record that it ran. After an intervening stop we
           // cannot prove that the frozen installation was not downgraded.
@@ -989,6 +1146,7 @@ export function createServer() {
               saveAccountState(PRIVATE_HOME, key, st);
             }
           }
+          rollbackDurable = false;
           setRollbackPrepared(PRIVATE_HOME, false);
           rollbackPrepared = false;
           rollbackMayHaveRun = false;
@@ -1020,6 +1178,7 @@ export function createServer() {
           delete job.missingAttempts;
           job.attempts = 0;
           job.nextAttemptAt = 0;
+          if (job.status === "running") job.resultWaitUntil = Date.now() + RESULT_TIMEOUT_MS;
           // Retrying a prepared admission can only address its original scope.
           if (job.status === "admitting") job.recoveryOnly = true;
           st.pending.push(job);
@@ -1038,22 +1197,41 @@ export function createServer() {
         const acct = loadAccount(PRIVATE_HOME, body.account);
         if (!acct) return sendJson(res, 404, { error: "account_not_found" });
         const st = loadAccountState(PRIVATE_HOME, acct.key);
-        if (st.inboxVersion === INBOX_VERSION) return sendJson(res, 409, { error: "cutover_already_confirmed" });
-        if (st.inboxVersion !== undefined) return sendJson(res, 409, { error: "unsupported_inbox_version" });
-        if (st.pending.length || st.held.length) return sendJson(res, 409, { error: "cutover_pending_jobs" });
         const handled = body.handled ?? [];
         if (!Array.isArray(handled) || handled.length > 1000
           || handled.some((id) => typeof id !== "string" || !/^[^:]+:.+$/.test(id) || id.length > 512)) {
           return sendJson(res, 400, { error: "invalid_handled_message_ids" });
         }
+        if (st.inboxVersion === INBOX_VERSION) {
+          if (handled.some((id) => !st.legacyHandledIds?.includes(id))) {
+            return sendJson(res, 409, { error: "cutover_already_confirmed" });
+          }
+          // The previous call may have renamed the marker before its directory
+          // fsync failed. Re-establish durability before starting a missing
+          // receiver; a healthy receiver should not be restarted.
+          syncAccountStateDirectory(PRIVATE_HOME, acct.key);
+          reconcileAccountRunner(acct, { syncedInbox: true });
+          return sendJson(res, 200, redactedStatus());
+        }
+        if (st.pending.length || st.held.length) return sendJson(res, 409, { error: "cutover_pending_jobs" });
         const handledIds = new Set([...(st.legacyHandledIds || []), ...handled]);
         if (handledIds.size > 10000) return sendJson(res, 400, { error: "too_many_handled_message_ids" });
         st.legacyHandledIds = [...handledIds];
         st.dedupeIds = [...st.dedupeIds.filter((id) => !handledIds.has(id)), ...handledIds];
         st.inboxVersion = INBOX_VERSION;
-        saveAccountState(PRIVATE_HOME, acct.key, st);
-        stopRunner(acct.key);
-        reconcileRunners();
+        try {
+          saveAccountState(PRIVATE_HOME, acct.key, st);
+        } catch (err) {
+          const persisted = loadAccountState(PRIVATE_HOME, acct.key);
+          if (persisted.inboxVersion !== INBOX_VERSION
+            || persisted.cursor !== st.cursor
+            || persisted.legacyHandledIds?.length !== handledIds.size
+            || !persisted.legacyHandledIds.every((id) => handledIds.has(id))) throw err;
+          // A post-rename error can be repaired by syncing the directory
+          // again. If that also fails, leave the receiver stopped.
+          syncAccountStateDirectory(PRIVATE_HOME, acct.key);
+        }
+        reconcileAccountRunner(acct, { syncedInbox: true });
         return sendJson(res, 200, redactedStatus());
       }
       if (req.method === "POST" && url.pathname === "/control/login") {
@@ -1063,6 +1241,7 @@ export function createServer() {
         if (!activeLogin || !loginActive(activeLogin) || activeLogin.status !== "need_verifycode") {
           return sendJson(res, 409, { error: "qr_not_waiting_for_code" });
         }
+        if (body.challengeId !== activeLogin.challengeId) return sendJson(res, 409, { error: "qr_challenge_changed" });
         if (activeLogin.verifying || activeLogin.verifyCode) return sendJson(res, 409, { error: "qr_code_already_pending" });
         const code = typeof body.code === "string" ? body.code.trim() : "";
         if (!/^\d{1,16}$/.test(code)) return sendJson(res, 400, { error: "invalid_pairing_code" });
@@ -1101,14 +1280,31 @@ export function createServer() {
         cancelQrLogin(acct.key);
         stopRunner(acct.key);
         deleteAccount(PRIVATE_HOME, acct.key);
+        workingByAccount.delete(acct.key);
         return sendJson(res, 200, redactedStatus());
       }
       return sendJson(res, 404, { error: "not_found" });
     } catch (e) {
+      if (e instanceof ControlRequestError) {
+        if (e.status === 413) res.setHeader("Connection", "close");
+        req.resume();
+        return sendJson(res, e.status, { error: e.message });
+      }
       return sendJson(res, e instanceof AccountStorageError ? 409 : 500, { error: String(e?.message || e) });
     }
   });
-  server.once("listening", reconcileRunners);
+  server.once("listening", () => {
+    try {
+      // A competing process that cannot bind must not replace the control
+      // token of the one already listening. Also record an OS-selected port.
+      writePrivate(join(PRIVATE_HOME, "control.json"), { port: server.address().port, token: CONTROL_TOKEN });
+      reconcileRunners();
+    } catch (err) {
+      stopRunners();
+      server.close();
+      server.emit("error", err);
+    }
+  });
   server.once("close", stopRunners);
   return server;
 }

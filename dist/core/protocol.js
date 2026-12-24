@@ -9,6 +9,8 @@ const ITEM_IMAGE = 2;
 const ITEM_VOICE = 3;
 const ITEM_FILE = 4;
 const ITEM_VIDEO = 5;
+const MAX_ILINK_RESPONSE_BYTES = 64 * 1024;
+const MAX_UPDATES_BYTES = 8 * 1024 * 1024;
 
 export class InvalidWechatMessage extends Error {}
 
@@ -104,7 +106,35 @@ export function normalizeWechatMessage(raw) {
   };
 }
 
-async function postJson({ baseUrl, endpoint, token, body, timeoutMs, signal }) {
+export async function readBoundedText(response, maxBytes, errorCode) {
+  if (!response.body) return "";
+  if (Number(response.headers.get("content-length")) > maxBytes) {
+    await response.body.cancel().catch(() => {});
+    throw new Error(errorCode);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const chunks = [];
+  let size = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) { done = true; break; }
+      size += next.value.byteLength;
+      if (size > maxBytes) throw new Error(errorCode);
+      chunks.push(decoder.decode(next.value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    return chunks.join("");
+  } finally {
+    if (!done) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function postJson({ baseUrl, endpoint, token, body, timeoutMs, signal, maxBytes = MAX_ILINK_RESPONSE_BYTES }) {
+  baseUrl = ilinkBaseUrl(baseUrl, { allowLoopback: true });
   const url = new URL(endpoint, baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -119,9 +149,11 @@ async function postJson({ baseUrl, endpoint, token, body, timeoutMs, signal }) {
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    const text = await res.text();
-    if (!res.ok) throw Object.assign(new Error(`ilink_http_${res.status}`), { status: res.status });
-    return text;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw Object.assign(new Error(`ilink_http_${res.status}`), { status: res.status });
+    }
+    return await readBoundedText(res, maxBytes, "ilink_response_too_large");
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
@@ -136,11 +168,14 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf, timeoutMs = 35
       token,
       timeoutMs,
       signal,
+      maxBytes: MAX_UPDATES_BYTES,
       body: { get_updates_buf: getUpdatesBuf || "", base_info: {} },
     });
     let parsed;
     try { parsed = parseLosslessJson(text); } catch { throw new Error("ilink_invalid_updates"); }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("ilink_invalid_updates");
+    if (parsed.ret === -14) throw new Error("ilink_getupdates_ret_-14");
+    if (parsed.errcode === -14) throw new Error("ilink_getupdates_err_-14");
     if (typeof parsed.ret === "number" && parsed.ret !== 0) {
       throw new Error(`ilink_getupdates_ret_${parsed.ret}`);
     }
@@ -154,9 +189,7 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf, timeoutMs = 35
     }
     return parsed;
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      return { ret: 0, msgs: [], get_updates_buf: getUpdatesBuf || "" };
-    }
+    if (!signal?.aborted && err?.name === "AbortError") return null;
     throw err;
   }
 }
@@ -236,6 +269,9 @@ export async function getQrcodeStatus(baseUrl = DEFAULT_ILINK_BASE_URL, qrcode, 
     redirect: "error",
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
-  if (!res.ok) throw new Error(`ilink_qr_status_http_${res.status}`);
-  return await res.json();
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`ilink_qr_status_http_${res.status}`);
+  }
+  return JSON.parse(await readBoundedText(res, MAX_ILINK_RESPONSE_BYTES, "ilink_response_too_large"));
 }

@@ -39,15 +39,18 @@ function safeFileName(name, fallback) {
 }
 
 function decodeAesKey(item) {
-  if (item.aeskeyHex && /^[0-9a-fA-F]{32}$/.test(item.aeskeyHex)) {
+  if (typeof item.aeskeyHex === "string" && /^[0-9a-fA-F]{32}$/.test(item.aeskeyHex)) {
     return Buffer.from(item.aeskeyHex, "hex");
   }
   const b64 = item.cdn?.aes_key;
-  if (!b64) return null;
-  const raw = Buffer.from(b64, "base64");
-  if (raw.length === 16) return raw;
-  if (raw.length === 32 && /^[0-9a-fA-F]{32}$/.test(raw.toString("ascii"))) {
-    return Buffer.from(raw.toString("ascii"), "hex");
+  if (typeof b64 === "string" && b64.length <= 44 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    const raw = Buffer.from(b64, "base64");
+    if (raw.length === 16) return raw;
+    const hex = raw.toString("utf8");
+    if (raw.length === 32 && /^[0-9a-fA-F]{32}$/.test(hex)) return Buffer.from(hex, "hex");
+  }
+  if (item.aeskeyHex || b64 || (item.cdn?.encrypt_type && item.cdn.encrypt_type !== "0")) {
+    throw new Error("invalid_media_key");
   }
   return null;
 }
@@ -117,13 +120,13 @@ export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_
   for (let i = 0; i < Math.min(mediaList.length, MAX_ITEMS); i++) {
     const item = mediaList[i];
     try {
+      const key = decodeAesKey(item);
       const url = downloadUrl(item.cdn, cdnBase);
       if (!url) { failed++; continue; }
       const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
       const encrypted = await fetchMediaBytes(url, signal ? AbortSignal.any([signal, timeout]) : timeout);
       signal?.throwIfAborted();
       if (!encrypted.length) { failed++; continue; }
-      const key = decodeAesKey(item);
       let data = encrypted;
       if (key) {
         const decipher = createDecipheriv("aes-128-ecb", key, null);

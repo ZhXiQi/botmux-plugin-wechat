@@ -13,6 +13,7 @@ const ERROR_LABEL = {
   logout_pending_jobs: "此账号还有待处理或已挂起的任务。请核对任务后再决定是否强制移除。",
   qr_incorrect_code: "配对码未通过，请核对后重新输入。",
   qr_status_unavailable: "暂时无法取得扫码进度，正在重试。",
+  qr_challenge_changed: "二维码已更换。请核对当前登录请求，再输入手机上的新配对码。",
   qr_replaced_after_block: "配对码错误次数过多，已更换二维码。",
   qr_already_bound: "微信返回已绑定，没有发放新凭证。",
   renew_account_required: "这是已绑定的账号，请使用该账号的「重新扫码」。",
@@ -30,7 +31,7 @@ export default function WechatDashboard({ api }) {
   const [settings, setSettings] = useState(null);
   const [bots, setBots] = useState([]);
   const [newBotId, setNewBotId] = useState("");
-  const [verifyCode, setVerifyCode] = useState("");
+  const [pinDraft, setPinDraft] = useState(null);
   const [drafts, setDrafts] = useState({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -91,11 +92,14 @@ export default function WechatDashboard({ api }) {
       const res = await api.saveSettings({ action, payload });
       if (res && res.ok === false) {
         setError(res.error || "操作失败");
-        if (["account_config_changed", "logout_pending_jobs"].includes(res.error)) await refresh(true);
+        if (["account_config_changed", "logout_pending_jobs", "qr_challenge_changed", "qr_not_waiting_for_code"].includes(res.error)) {
+          if (action === "verify") setPinDraft(null);
+          await refresh(true);
+        }
       } else if (res) {
         setSettings(res);
         if (clearDraftKey) clearDraft(clearDraftKey);
-        if (["verify", "login"].includes(action)) setVerifyCode("");
+        if (["verify", "login"].includes(action)) setPinDraft(null);
         if (successNote) setNote(successNote);
       } else {
         await refresh(true);
@@ -134,13 +138,17 @@ export default function WechatDashboard({ api }) {
 
   const accounts = settings?.accounts || [];
   const login = settings?.login;
+  const verifyCode = login?.challengeId && pinDraft?.challengeId === login.challengeId ? pinDraft.code : "";
   const writable = settings?.serviceRunning && !settings?.rollbackPrepared && !busy;
 
   return h("div", { style: { padding: "16px", maxWidth: "820px", fontFamily: "system-ui, sans-serif" } },
     h("h2", null, "WeChat 多账号多模态网关"),
     h("p", { style: { color: "#666" } },
       settings?.serviceRunning ? "服务运行中（支持多账号同时在线、图片/语音/文件 AES 解密）" : "服务未运行，请先启动 wechat 插件服务"),
-    settings?.rollbackPrepared ? h("p", { role: "status" }, "已冻结收件，等待回滚。如不回滚，请运行 botmux wechat:rollback cancel。") : null,
+    settings?.rollbackPrepared ? h("p", { role: "status" },
+      settings.rollbackDurable === false
+        ? "已暂停收发，但回滚标记未确认写盘。请修复存储并重试 prepare，暂勿降级。"
+        : "已冻结收件，等待回滚。如不回滚，请运行 botmux wechat:rollback cancel。") : null,
     settings?.error ? h("div", { role: "status" }, settings.error) : null,
     error ? h("div", { role: "alert", style: { color: "#c00", marginBottom: "10px", fontSize: "13px" } }, ERROR_LABEL[error] || error) : null,
     note ? h("div", { style: { color: "#090", marginBottom: "10px", fontSize: "13px" } }, note) : null,
@@ -175,9 +183,10 @@ export default function WechatDashboard({ api }) {
           ? h("img", { src: login.qrDataUrl, alt: "微信登录二维码", style: { width: "180px", height: "180px", marginTop: "8px" } }) : null,
         login.status === "need_verifycode" ? h("div", { style: { marginTop: "8px", display: "flex", gap: "8px" } },
           h("input", { placeholder: "输入手机配对码", inputMode: "numeric", autoComplete: "off", value: verifyCode,
-            disabled: !writable || login.verifying, onChange: (e) => setVerifyCode(e.target.value) }),
-          h("button", { disabled: !writable || login.verifying || !/^\d{1,16}$/.test(verifyCode.trim()),
-            onClick: () => run("verify", { code: verifyCode.trim() }) }, login.verifying ? "验证中…" : "提交配对码")
+            disabled: !writable || !login.challengeId || login.verifying,
+            onChange: (e) => setPinDraft({ code: e.target.value, challengeId: login.challengeId }) }),
+          h("button", { disabled: !writable || !login.challengeId || login.verifying || !/^\d{1,16}$/.test(verifyCode.trim()),
+            onClick: () => run("verify", { code: verifyCode.trim(), challengeId: login.challengeId }) }, login.verifying ? "验证中…" : "提交配对码")
         ) : null
       ) : null
     ),

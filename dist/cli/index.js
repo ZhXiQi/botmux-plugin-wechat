@@ -70,7 +70,7 @@ export default {
         const { accounts, unavailable } = scanAccounts(home);
         return JSON.stringify({
           ok: true, serviceRunning: false, rollbackPrepared: isRollbackPrepared(home),
-          accounts: [...accounts.map((a) => accountStatus(home, a, false)), ...unavailable],
+          accounts: [...accounts.map((a) => accountStatus(home, a)), ...unavailable],
         }, null, 2);
       }
     },
@@ -79,7 +79,10 @@ export default {
     description: "扫码新增账号，或为已绑定账号续登",
     async run(ctx) {
       const args = ctx?.args || [];
-      const { flags } = parseFlags(args);
+      const { flags, positional } = parseFlags(args);
+      if (positional.length || flags.account === true || flags.bot === true || flags["allow-from"] === true) {
+        throw new Error("--account、--bot 和 --allow-from 需要参数");
+      }
       const payload = {};
       if (typeof flags.account === "string") payload.account = flags.account.trim();
       if (typeof flags.bot === "string") payload.botId = flags.bot.trim();
@@ -91,6 +94,7 @@ export default {
         ok: res.status !== "failed" && res.status !== "expired" && res.status !== "cancelled",
         status: res.status,
         qrUrl: res.qrUrl,
+        challengeId: res.challengeId,
         expiresAt: res.expiresAt,
         error: res.error,
         hint: res.qrUrl ? "请在 Botmux Dashboard -> 插件 -> WeChat (Multi-Account) 扫码，或使用 qrUrl 生成二维码扫码" : undefined,
@@ -100,11 +104,17 @@ export default {
   "wechat:verify": {
     description: "输入配对码",
     async run(ctx) {
-      const args = ctx?.args || [];
-      const { positional } = parseFlags(args);
+      const { flags, positional } = parseFlags(ctx?.args || []);
       const code = positional[0] || "";
-      if (!/^\d{1,16}$/.test(code)) throw new Error("请提供手机显示的数字配对码：botmux wechat:verify <code>");
-      const res = await callControl("verify", { code });
+      if (positional.length !== 1 || !/^\d{1,16}$/.test(code)) throw new Error("用法：botmux wechat:verify <code> --challenge <challengeId>");
+      let challengeId = flags.challenge;
+      if (challengeId === undefined) {
+        const { login } = await callControl("status");
+        if (login?.status !== "need_verifycode") throw new Error("qr_not_waiting_for_code");
+        challengeId = login.challengeId;
+      }
+      if (typeof challengeId !== "string" || !/^[0-9a-f]{32}$/.test(challengeId)) throw new Error("请使用有效的 --challenge <challengeId>");
+      const res = await callControl("verify", { code, challengeId });
       return JSON.stringify(res, null, 2);
     },
   },

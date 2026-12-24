@@ -1,4 +1,4 @@
-import { constants, closeSync, openSync, readFileSync, writeFileSync, fsyncSync, renameSync, mkdirSync, lstatSync, fstatSync, fchmodSync, chmodSync, existsSync, unlinkSync, readdirSync, rmSync } from "node:fs";
+import fs, { constants, closeSync, openSync, readFileSync, writeFileSync, renameSync, mkdirSync, lstatSync, fstatSync, fchmodSync, chmodSync, existsSync, unlinkSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes, createHash } from "node:crypto";
@@ -42,6 +42,12 @@ export function readPrivate(path, fallback) {
   }
 }
 
+export function syncPrivateDirectory(dir) {
+  if (process.platform === "win32") return;
+  const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY);
+  try { fs.fsyncSync(fd); } finally { closeSync(fd); }
+}
+
 export function writePrivateBytes(path, bytes, durable = false) {
   secureDir(dirname(path));
   if (existsSync(path) && lstatSync(path).isSymbolicLink()) throw new Error("unsafe_private_file");
@@ -51,14 +57,11 @@ export function writePrivateBytes(path, bytes, durable = false) {
     fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     writeFileSync(fd, bytes);
     fchmodSync(fd, 0o600);
-    fsyncSync(fd);
+    fs.fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
     renameSync(temp, path);
-    if (durable && process.platform !== "win32") {
-      const dirFd = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
-      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
-    }
+    if (durable) syncPrivateDirectory(dirname(path));
   } finally {
     if (fd !== undefined) closeSync(fd);
     try { if (existsSync(temp)) unlinkSync(temp); } catch {}
@@ -72,7 +75,7 @@ export function writePrivate(path, value, durable = false) {
 export function readSecret(path) {
   let fd;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 4096 || (stat.mode & 0o077)) throw new Error("unsafe_secret_file");
     return readFileSync(fd, "utf8").trim();
@@ -269,6 +272,10 @@ export function saveAccountState(home, key, state) {
   writePrivate(accountStatePath(home, key), trimmed, true);
 }
 
+export function syncAccountStateDirectory(home, key) {
+  syncPrivateDirectory(dirname(accountStatePath(home, key)));
+}
+
 export function initializeAccountInbox(home, key) {
   secureDir(join(home, "accounts"));
   const path = accountStatePath(home, key);
@@ -288,7 +295,7 @@ export function setRollbackPrepared(home, prepared) {
   writePrivate(join(home, "rollback.json"), prepared, true);
 }
 
-export function accountStatus(home, acct, running) {
+export function accountStatus(home, acct, { running = false, receiving = false, lastPollAt = null } = {}) {
   const identity = {
     key: acct.key,
     accountId: acct.accountId,
@@ -308,15 +315,15 @@ export function accountStatus(home, acct, running) {
   return {
     ...identity,
     running,
-    receiving: running && st.inboxVersion === INBOX_VERSION,
+    receiving: running && receiving && st.inboxVersion === INBOX_VERSION,
     needsLegacyCutover: st.inboxVersion !== INBOX_VERSION,
-    lastPollAt: st.lastPollAt,
+    lastPollAt: lastPollAt ?? st.lastPollAt,
     lastError: st.lastError,
     pendingCount: st.pending.length,
     heldCount: st.held.length,
     rejectedCount: st.rejected.length,
     failedCount: st.failed.length,
     waitingForCoreCount: st.pending.filter((job) => ["admitting", "running"].includes(job.status) && job.lastError).length,
-    deliveryError: st.pending.find((job) => job.lastError)?.lastError ?? st.failed.at(-1)?.error ?? null,
+    deliveryError: st.pending.find((job) => job.lastError)?.lastError ?? st.held.at(-1)?.lastError ?? st.failed.at(-1)?.error ?? null,
   };
 }

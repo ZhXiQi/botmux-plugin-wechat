@@ -118,7 +118,7 @@ test("Dashboard keeps the revision from the start of editing and never silently 
 test("Dashboard displays pairing progress and requires confirmation to discard account work", async (t) => {
   let settings = {
     ...settingsFor({ ...original, pendingCount: 1, heldCount: 2, rejectedCount: 3 }),
-    login: { status: "need_verifycode" },
+    login: { status: "need_verifycode", challengeId: "first-challenge" },
   };
   const requests = [];
   const view = await mount(t, {
@@ -132,8 +132,13 @@ test("Dashboard displays pairing progress and requires confirmation to discard a
   assert.match(view.text(), /挂起: 2.*拒收条目: 3/);
   assert.equal(view.button("提交配对码").props.disabled, true);
   view.edit("输入手机配对码", "012345");
+  settings = { ...settings, login: { ...settings.login, challengeId: "next-challenge" } };
+  await view.click("刷新状态");
+  assert.equal(view.input("输入手机配对码").props.value, "", "a new QR cannot inherit the old input");
+  assert.equal(view.button("提交配对码").props.disabled, true);
+  view.edit("输入手机配对码", "012345");
   await view.click("提交配对码");
-  assert.deepEqual(requests[0], { action: "verify", payload: { code: "012345" } });
+  assert.deepEqual(requests[0], { action: "verify", payload: { code: "012345", challengeId: "next-challenge" } });
   assert.equal(view.button("验证中…").props.disabled, true);
 
   let accepted = false;
