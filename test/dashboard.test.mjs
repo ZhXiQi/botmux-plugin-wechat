@@ -43,7 +43,7 @@ async function mount(t, { getSettings, saveSettings }) {
   t.after(() => { for (const hook of hooks) hook?.cleanup?.(); });
   const query = (predicate) => walk(current, predicate);
   const button = (label) => query((node) => node.type === "button" && node.children[0] === label)[0];
-  const input = (placeholder) => query((node) => node.type === "input" && node.props.placeholder.startsWith(placeholder))[0];
+  const input = (placeholder) => query((node) => node.type === "input" && node.props.placeholder?.startsWith(placeholder))[0];
   render();
   await Promise.resolve(); // Initial settings read.
   render();
@@ -157,4 +157,56 @@ test("Dashboard displays pairing progress and requires confirmation to discard a
   accepted = true;
   await view.click("退出移除");
   assert.deepEqual(requests[1], { action: "logout", payload: { account: original.key, discardPending: true } });
+});
+
+test("Dashboard rescan needs no second confirmation once the new binding is saved", async (t) => {
+  const expired = { ...original, enabled: false, pausedByExpiry: true, lastError: "ilink_getupdates_err_-14" };
+  const current = { ...original, accountId: "current-binding", key: "current-key", receiving: true, allowFrom: [] };
+  let settings = settingsFor(expired);
+  const requests = [];
+  const view = await mount(t, {
+    getSettings: async () => settings,
+    saveSettings: async (req) => {
+      requests.push(req);
+      return settings = { ...settings, login: { status: "wait", qrDataUrl: "data:image/svg+xml,mock-qr" } };
+    },
+  });
+  assert.match(view.text(), /旧队列为空，将自动移除旧绑定及本地附件/);
+  await view.click("重新扫码");
+  assert.match(view.text(), /微信登录二维码/);
+  settings = { ...settingsFor(current), login: { status: "replacing", accountId: current.accountId },
+    replacements: [{ sourceKey: expired.key, targetKey: current.key, status: "cleanup" }] };
+  await view.click("刷新状态");
+  assert.match(view.text(), /正在替换旧绑定/);
+  assert.doesNotMatch(view.text(), /已登录，旧绑定已移除|历史绑定/);
+  assert.equal(view.query(node => node.type === "img").length, 0);
+  for (const label of ["重新扫码", "退出移除", "暂停"]) assert.equal(view.button(label).props.disabled, true);
+  settings = { ...settingsFor(current), login: { status: "confirmed", replaced: true, accountId: current.accountId } };
+  await view.click("刷新状态");
+  assert.deepEqual(requests, [{ action: "login", payload: { account: expired.key } }]);
+  assert.match(view.text(), /已登录，旧绑定已移除/);
+  assert.match(view.text(), /已绑定微信账号 \(1\)/);
+  assert.doesNotMatch(view.text(), /test-account|历史绑定/);
+  assert.equal(view.query(node => node.type === "img").length, 0);
+  assert.equal(view.button("替换旧绑定"), undefined);
+  assert.equal(view.button("重新扫码").props.disabled, false);
+});
+
+test("Dashboard distinguishes incomplete removal from success and has no history section", async (t) => {
+  const expired = { ...original, enabled: false, pausedByExpiry: true };
+  const current = { ...original, accountId: "current-binding", key: "current-key", receiving: true };
+  let settings = { serviceRunning: true, accounts: [expired, current],
+    login: { status: "confirmed", accountId: current.accountId, error: "rebind_remove_unconfirmed" } };
+  const view = await mount(t, {
+    getSettings: async () => settings,
+    saveSettings: async () => assert.fail("no change should be sent"),
+  });
+  assert.match(view.text(), /未能确认旧绑定已移除/);
+  assert.doesNotMatch(view.text(), /已登录，旧绑定已移除/);
+  assert.match(view.text(), /已绑定微信账号 \(2\)/);
+  // A record from the older development build is hidden, not automatically deleted.
+  settings = { ...settingsFor(current), accounts: [{ ...expired, replacedBy: current.key }, current] };
+  await view.click("刷新状态");
+  assert.match(view.text(), /已绑定微信账号 \(1\)/);
+  assert.doesNotMatch(view.text(), /test-account|历史绑定|归档/);
 });

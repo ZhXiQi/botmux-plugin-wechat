@@ -7,6 +7,7 @@ const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
 const MAX_ITEMS = 10;
 const DOWNLOAD_TIMEOUT_MS = 30000;
 const MAX_REDIRECTS = 3;
+const SILK_HEADER = Buffer.from("#!SILK_V3");
 
 const AUDIO_FORMATS = {
   1: { extension: ".pcm", mimeType: "audio/pcm" },
@@ -16,6 +17,14 @@ const AUDIO_FORMATS = {
   7: { extension: ".mp3", mimeType: "audio/mpeg" },
   8: { extension: ".ogg", mimeType: "audio/ogg" },
 };
+
+function voiceFormat(data, encodeType) {
+  // Tencent's leading 0x02 marker is optional. The decrypted header is
+  // more reliable than encode_type for SILK on some WeChat clients.
+  const offset = data[0] === 0x02 ? 1 : 0;
+  if (data.subarray(offset, offset + SILK_HEADER.length).equals(SILK_HEADER)) return AUDIO_FORMATS[6];
+  return AUDIO_FORMATS[encodeType] ?? { extension: ".audio", mimeType: undefined };
+}
 
 function detectImageFormat(buf) {
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
@@ -140,7 +149,7 @@ export async function saveWechatMedia(mediaList, destDir, cdnBase = DEFAULT_CDN_
         fileName += img.extension;
         mimeType = img.mimeType;
       } else if (item.type === "voice") {
-        const audio = AUDIO_FORMATS[item.encodeType] ?? { extension: ".audio", mimeType: undefined };
+        const audio = voiceFormat(data, item.encodeType);
         fileName += audio.extension;
         mimeType = audio.mimeType;
       } else if (item.type === "video") {

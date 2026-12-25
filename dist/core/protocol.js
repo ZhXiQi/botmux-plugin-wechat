@@ -11,6 +11,7 @@ const ITEM_FILE = 4;
 const ITEM_VIDEO = 5;
 const MAX_ILINK_RESPONSE_BYTES = 64 * 1024;
 const MAX_UPDATES_BYTES = 8 * 1024 * 1024;
+const MAX_SERVER_MESSAGE_ID = 18446744073709551615n;
 
 export class InvalidWechatMessage extends Error {}
 
@@ -84,12 +85,14 @@ export function normalizeWechatMessage(raw) {
     if (item?.type === ITEM_TEXT && typeof item.text_item?.text === "string") {
       const t = item.text_item.text.trim();
       if (t) texts.push(t);
-    } else if (item?.type === ITEM_VOICE && typeof item.voice_item?.text === "string" && item.voice_item.text.trim()) {
-      texts.push(item.voice_item.text.trim());
     } else if ([ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO].includes(item?.type)) {
+      // A voice item can carry both a transcript and an audio CDN reference.
+      const transcript = item.type === ITEM_VOICE && typeof item.voice_item?.text === "string"
+        ? item.voice_item.text.trim() : "";
+      if (transcript) texts.push(transcript);
       const m = mediaFromItem(item);
       if (m) media.push(m);
-      else unsupportedItemTypes.push(item.type);
+      else if (!transcript) unsupportedItemTypes.push(item.type);
     } else if (typeof item?.type === "number") {
       unsupportedItemTypes.push(item.type);
     }
@@ -194,6 +197,17 @@ export async function getUpdates({ baseUrl, token, getUpdatesBuf, timeoutMs = 35
   }
 }
 
+function hasServerMessageReceipt(reply) {
+  const { message_id: id, errmsg } = reply;
+  // Tencent's SendMessageResp uses a server-assigned uint64 message_id.
+  // Without a numeric status, accept only that receipt shape, not arbitrary
+  // 2xx JSON or an echoed client_id.
+  return Object.keys(reply).every((key) => key === "message_id" || key === "errmsg")
+    && (errmsg === undefined || errmsg === "")
+    && typeof id === "string" && /^[1-9][0-9]{0,19}$/.test(id)
+    && BigInt(id) <= MAX_SERVER_MESSAGE_ID;
+}
+
 export async function sendText({ baseUrl, token, to, text, contextToken, clientId: customClientId, timeoutMs = 15000, signal }) {
   const clientId = customClientId || `botmux-wechat-${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
   const respText = await postJson({
@@ -217,17 +231,17 @@ export async function sendText({ baseUrl, token, to, text, contextToken, clientI
   });
   const unconfirmed = () => new Error("ilink_send_unconfirmed");
   let parsed;
-  try { parsed = JSON.parse(respText); } catch { throw unconfirmed(); }
+  try { parsed = parseLosslessJson(respText); } catch { throw unconfirmed(); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw unconfirmed();
   // HTTP 2xx says the transport responded, not that iLink accepted the chunk.
   const { ret, errcode } = parsed;
   if (ret === -14) throw new Error("ilink_send_ret_-14");
   if (errcode === -14) throw new Error("ilink_send_err_-14");
-  if ((ret === undefined && errcode === undefined)
-    || (ret !== undefined && !Number.isSafeInteger(ret))
+  if ((ret !== undefined && !Number.isSafeInteger(ret))
     || (errcode !== undefined && !Number.isSafeInteger(errcode))) throw unconfirmed();
   if (ret) throw Object.assign(new Error(`ilink_send_ret_${ret}`), { deliveryRejected: true });
   if (errcode) throw Object.assign(new Error(`ilink_send_err_${errcode}`), { deliveryRejected: true });
+  if (ret === undefined && errcode === undefined && !hasServerMessageReceipt(parsed)) throw unconfirmed();
 }
 
 export function ilinkBaseUrl(raw, { allowLoopback = false } = {}) {

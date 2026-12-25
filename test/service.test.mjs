@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createCipheriv } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import cli from "../dist/cli/index.js";
 import { getSettings, saveSettings } from "../dist/server/settings.js";
 import {
   INBOX_VERSION, accountKey, accountMediaDir, initializeAccountInbox, loadAccountState,
-  readPrivate, saveAccount, saveAccountState, writePrivate, writePrivateBytes,
+  readPrivate, saveAccount, saveAccountState, stageBindingReplacement, writePrivate, writePrivateBytes,
 } from "../dist/core/store.js";
 
 const owner = "owner@im.wechat";
@@ -215,7 +216,7 @@ async function fixture(t, allowFrom = [friend], { legacy = false, accountExists 
   globalThis.fetch = async (input, init) => {
     const url = new URL(input);
     const local = [cdnOrigin, qrRelay].includes(url.origin) ? new URL(url.pathname + url.search, f.backendUrl) : url;
-    assert.equal(local.hostname, "127.0.0.1", "integration tests only allow loopback requests");
+    assert.ok(local.origin === f.backendUrl || local.origin === pluginUrl, "integration tests only allow this fixture's endpoints");
     if (url.pathname.endsWith("/get_qrcode_status")) {
       f.qrPolls.push({ origin: url.origin, qrcode: url.searchParams.get("qrcode"), code: url.searchParams.get("verify_code") });
     }
@@ -255,11 +256,13 @@ async function fixture(t, allowFrom = [friend], { legacy = false, accountExists 
     assert.equal(readPrivate(join(privateHome, "control.json")).port, plugin.address().port);
   };
   f.stop = async () => { await close(plugin); };
-  f.startProcess = async () => {
-    child = spawn(process.execPath, [fileURLToPath(new URL("../dist/service/server.js", import.meta.url))], {
+  f.startProcess = async (preload) => {
+    const entry = fileURLToPath(new URL("../dist/service/server.js", import.meta.url));
+    child = spawn(process.execPath, [...(preload ? ["--import", preload] : []), entry], {
       env: { ...process.env }, stdio: ["ignore", "ignore", "inherit"],
     });
     await once(child, "spawn");
+    return child;
   };
   f.stopProcess = async (signal = "SIGTERM") => {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -323,6 +326,40 @@ test("separate contacts keep separate admissions and routes for matching message
     .map((v) => v.payload.instruction.match(/<file n="1" path="([^"]+)"/)[1]);
   assert.notEqual(files[0], files[1]);
   assert.deepEqual((await Promise.all(files.map((file) => readFile(file, "utf8")))).sort(), ["first attachment", "second attachment"]);
+});
+
+test("a voice message with a transcript delivers both text and decrypted audio to Core", testOptions, async (t) => {
+  const f = await fixture(t);
+  const transcript = "mock voice transcript";
+  const key = Buffer.alloc(16, 7);
+  const audio = Buffer.from("\x02#!SILK_V3\x02\x00ab");
+  const cipher = createCipheriv("aes-128-ecb", key, null);
+  const encrypted = Buffer.concat([cipher.update(audio), cipher.final()]);
+  f.mediaResult = (query) => query === "voice-cdn" ? encrypted : null;
+  const msg = message(1, "");
+  msg.item_list = [{
+    type: 3, voice_item: {
+      text: transcript, encode_type: 4,
+      media: { encrypt_query_param: "voice-cdn", aes_key: key.toString("base64") },
+    },
+  }];
+  f.batch("", "c1", msg);
+  await f.start();
+  await until(() => f.state().dedupeIds.includes(`${owner}:1`), "the voice reply to settle");
+
+  assert.deepEqual(f.downloads, ["voice-cdn"]);
+  assert.equal(f.triggers.length, 1);
+  const { envelope, instruction } = f.triggers[0].payload;
+  assert.equal(envelope.rawText, transcript);
+  const attachment = instruction.match(/<voice n="1" path="([^"]+)" mime_type="audio\/silk" \/>/);
+  assert.ok(attachment, "Core receives the voice attachment alongside the transcript");
+  assert.ok(attachment[1].startsWith(accountMediaDir(f.privateHome, f.saved.key) + "/"));
+  assert.ok(attachment[1].endsWith("/voice-1.silk"));
+  assert.deepEqual(await readFile(attachment[1]), audio);
+  assert.deepEqual(f.sends.map(m => m.item_list[0].text_item.text), [transcript]);
+  assert.deepEqual(f.state().pending, []);
+  assert.deepEqual(f.state().held, []);
+  assert.deepEqual(f.state().failed, []);
 });
 
 test("pausing preserves unstarted jobs and resumes the same contact in order", testOptions, async (t) => {
@@ -612,6 +649,327 @@ test("targeted renewal rejects a QR scan for a different account", testOptions, 
   assert.deepEqual(res.accounts.map((a) => a.accountId), [accountId]);
 });
 
+const newBindingId = "new-test-binding";
+const newBindingKey = accountKey(newBindingId);
+const bindingDir = (f, key) => join(f.privateHome, "accounts", key);
+const accountRoot = f => join(f.privateHome, "accounts");
+const replacementFiles = f => fs.readdirSync(accountRoot(f)).filter(name => name.startsWith(".rebind-"));
+
+async function expiredBinding(t, { otherOwner } = {}) {
+  const f = await fixture(t);
+  const old = f.state();
+  old.cursor = "expired-binding-cursor";
+  old.routes = { [`${botId}:${owner}`]: "old-session" };
+  old.dedupeIds = [`${owner}:1`];
+  saveAccountState(f.privateHome, f.saved.key, old);
+  f.failPoll = (cursor) => cursor === old.cursor ? { errcode: -14 } : null;
+  f.confirmation.ilink_bot_id = newBindingId;
+  if (otherOwner) {
+    const other = saveAccount(f.privateHome, {
+      accountId: "other-binding", ownerUserId: otherOwner, token: "other-token",
+      enabled: true, botId, baseUrl: f.backendUrl, apiUrl: f.backendUrl,
+    });
+    initializeAccountInbox(f.privateHome, other.key);
+    saveAccountState(f.privateHome, other.key, { ...loadAccountState(f.privateHome, other.key), cursor: "other-cursor" });
+  }
+  await f.start();
+  await until(() => f.state().lastError === "ilink_getupdates_err_-14", "the old binding to pause on -14");
+  return f;
+}
+
+function finishedScan(f) {
+  return until(async () => {
+    const { login } = await f.control("status");
+    return ["confirmed", "failed", "expired", "cancelled"].includes(login.status) && login;
+  }, "the QR confirmation decision");
+}
+
+async function scanForRebind(f, payload = { account: f.saved.key }) {
+  await f.control("login", payload);
+  return finishedScan(f);
+}
+
+function stageFixtureReplacement(f) {
+  return stageBindingReplacement(f.privateHome, {
+    ...readPrivate(join(bindingDir(f, f.saved.key), "account.json")), key: f.saved.key,
+  }, {
+    accountId: newBindingId, ownerUserId: owner, token: "renewed-token",
+    botId, apiUrl: f.backendUrl, baseUrl: f.backendUrl, allowFrom: [],
+    enabled: true, pausedByExpiry: false, loggedInAt: Date.now(),
+  });
+}
+
+function delayNextQrConfirmation(f) {
+  const entered = deferred(), release = deferred();
+  f.qrReply = async () => {
+    f.qrReply = () => null;
+    entered.resolve();
+    await release.promise;
+    return null;
+  };
+  return { entered: entered.promise, release: release.resolve };
+}
+
+test("rescanning an expired binding automatically removes the old account after saving the new one", testOptions, async (t) => {
+  const f = await expiredBinding(t, { otherOwner: "other-owner@im.wechat" });
+  const oldDir = bindingDir(f, f.saved.key), newDir = bindingDir(f, newBindingKey);
+  const oldAccount = await readFile(join(oldDir, "account.json"));
+  const oldInbox = await readFile(join(oldDir, "state.json"));
+  const media = accountMediaDir(f.privateHome, f.saved.key);
+  await mkdir(media, { recursive: true });
+  await writeFile(join(media, "old-attachment"), "remove only after the replacement is saved");
+  const otherKey = accountKey("other-binding");
+  const otherDir = bindingDir(f, otherKey);
+  const otherAccount = await readFile(join(otherDir, "account.json"));
+  const otherInbox = await readFile(join(otherDir, "state.json"));
+  const otherFile = join(accountMediaDir(f.privateHome, otherKey), "keep.txt");
+  writePrivateBytes(otherFile, "unrelated attachment");
+
+  const scan = delayNextQrConfirmation(f);
+  try {
+    const started = await saveSettings(f.settingsApi, { action: "login", payload: { account: f.saved.key } });
+    assert.equal(started.ok, true);
+    await scan.entered;
+    assert.equal((await f.control("status")).login.status, "wait");
+    assert.equal(fs.existsSync(newDir), false);
+    assert.deepEqual(await readFile(join(oldDir, "account.json")), oldAccount);
+    assert.deepEqual(await readFile(join(oldDir, "state.json")), oldInbox);
+    assert.equal(fs.existsSync(join(media, "old-attachment")), true);
+  } finally {
+    scan.release();
+  }
+
+  const login = await finishedScan(f);
+  assert.equal(login.status, "confirmed");
+  assert.equal(login.replaced, true);
+  assert.equal(login.error, null);
+  for (const field of ["qrUrl", "qrDataUrl", "challengeId"]) assert.equal(login[field], null);
+  const confirmed = await getSettings(f.settingsApi);
+  assert.doesNotMatch(JSON.stringify(confirmed), /initial-token|renewed-token/);
+  const replacement = confirmed.accounts.find(a => a.key === newBindingKey);
+  assert.ok(replacement.receiving && replacement.enabled);
+  assert.equal(replacement.botId, botId);
+  assert.deepEqual(replacement.allowFrom, []);
+  assert.equal(confirmed.accounts.some(a => a.key === f.saved.key), false);
+  assert.equal(confirmed.archivedAccounts, undefined);
+  assert.equal(confirmed.accounts.find(a => a.key === otherKey).receiving, true);
+  assert.equal(fs.existsSync(oldDir), false);
+  assert.equal(fs.existsSync(media), false);
+  assert.deepEqual(replacementFiles(f), []);
+  assert.equal(readPrivate(join(newDir, "account.json")).replacedBy, undefined);
+  assert.deepEqual(loadAccountState(f.privateHome, newBindingKey), {
+    inboxVersion: INBOX_VERSION, cursor: "", routes: {}, dedupeIds: [], pending: [], held: [],
+    rejected: [], failed: [], lastPollAt: null, lastError: null,
+  });
+  assert.equal(fs.existsSync(accountMediaDir(f.privateHome, newBindingKey)), false);
+
+  const firstPoll = await until(() => f.polls.find(p => p.token === "Bearer renewed-token"), "the first poll for the new binding");
+  assert.equal(firstPoll.cursor, "");
+  const incoming = { ...message(1, "new binding reply"), to_user_id: newBindingId };
+  const denied = { ...message(2, "old allowlist not inherited", friend), to_user_id: newBindingId };
+  f.batch("", "new-binding-cursor", incoming, denied);
+  await until(() => loadAccountState(f.privateHome, newBindingKey).dedupeIds.length === 1, "the new binding's reply to settle");
+  assert.deepEqual(f.sends.map(m => [m.token, m.context_token, m.item_list[0].text_item.text]), [
+    ["Bearer renewed-token", incoming.context_token, "new binding reply"],
+  ]);
+  assert.equal(f.triggers.length, 1);
+  assert.equal(f.triggers[0].payload.target.sessionId, undefined);
+
+  const oldRef = { account: f.saved.key };
+  for (const [action, payload] of [
+    ["login", oldRef],
+    ["queue", { ...oldRef, action: "list" }],
+  ]) assert.equal((await f.control(action, payload, 404)).error, "account_not_found");
+  assert.deepEqual(await readFile(join(otherDir, "account.json")), otherAccount);
+  assert.deepEqual(await readFile(join(otherDir, "state.json")), otherInbox);
+  assert.equal(await readFile(otherFile, "utf8"), "unrelated attachment");
+
+  await f.stop();
+  const offline = JSON.parse(await cli["wechat:status"].run());
+  assert.equal(offline.serviceRunning, false);
+  assert.equal(offline.accounts.some(a => a.key === f.saved.key), false);
+  assert.equal(offline.archivedAccounts, undefined);
+  const pollOffset = f.polls.length;
+  await f.start();
+  await until(() => f.polls.slice(pollOffset).some(p => p.token === "Bearer renewed-token"), "replacement polling after restart");
+  const restarted = await f.control("status");
+  assert.equal(restarted.accounts.some(a => a.key === f.saved.key), false);
+  assert.equal(restarted.archivedAccounts, undefined);
+  assert.ok(f.polls.slice(pollOffset).every(p => p.token !== "Bearer initial-token"));
+  assert.deepEqual((await readdir(join(f.privateHome, "accounts"))).sort(), [newBindingKey, otherKey].sort());
+});
+
+test("automatic replacement does not discard pending or held jobs", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const dir = bindingDir(f, f.saved.key);
+  const old = f.state();
+  const job = {
+    id: `${owner}:2`, senderId: owner, status: "sending", contextToken: "old-binding-context",
+    chunks: [{ text: "old reply", clientId: "old-2", sent: false }],
+  };
+  const oldAccount = await readFile(join(dir, "account.json"));
+  const oldFile = join(accountMediaDir(f.privateHome, f.saved.key), "keep.txt");
+  writePrivateBytes(oldFile, "keep old attachment");
+  for (const queue of ["pending", "held"]) {
+    saveAccountState(f.privateHome, f.saved.key, { ...old, [queue]: [job] });
+    const oldInbox = await readFile(join(dir, "state.json"));
+    const login = await scanForRebind(f);
+    assert.equal(login.status, "failed");
+    assert.equal(login.error, "rebind_pending_jobs");
+    assert.deepEqual(await readFile(join(dir, "account.json")), oldAccount);
+    assert.deepEqual(await readFile(join(dir, "state.json")), oldInbox);
+    assert.equal(await readFile(oldFile, "utf8"), "keep old attachment");
+    assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+  }
+  assert.deepEqual(f.sends, []);
+});
+
+test("a separate enrollment never removes an expired binding", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const oldPath = join(bindingDir(f, f.saved.key), "account.json");
+  const before = await readFile(oldPath);
+  const login = await scanForRebind(f, { botId, baseUrl: f.backendUrl });
+  assert.equal(login.status, "confirmed");
+  assert.equal(login.replaced, undefined);
+  const { accounts } = await f.control("status");
+  assert.deepEqual(accounts.map(a => [a.key, a.enabled]), [[f.saved.key, false], [newBindingKey, true]]);
+  assert.deepEqual(await readFile(oldPath), before);
+});
+
+test("legacy replaced bindings are not reactivated or silently deleted on restart", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const path = join(bindingDir(f, f.saved.key), "account.json");
+  const source = saveAccount(f.privateHome, { ...readPrivate(path), replacedBy: newBindingKey });
+  const old = f.state();
+  old.held = [{
+    id: `${owner}:2`, senderId: owner, status: "sending", chunks: [{ text: "old", clientId: "old-2" }],
+  }];
+  saveAccountState(f.privateHome, source.key, old);
+  const files = await Promise.all([readFile(path), readFile(join(bindingDir(f, source.key), "state.json"))]);
+  await f.stop();
+  const offline = JSON.parse(await cli["wechat:status"].run());
+  assert.equal(offline.accounts[0].replacedBy, newBindingKey);
+  const pollOffset = f.polls.length;
+  await f.start();
+  const { accounts: [status] } = await f.control("status");
+  assert.equal(status.replacedBy, newBindingKey);
+  assert.deepEqual([status.enabled, status.running, status.receiving], [false, false, false]);
+  assert.equal(f.polls.length, pollOffset);
+  assert.equal((await f.control("login", { account: source.key }, 409)).error, "binding_replaced");
+  assert.equal((await f.control("configure", { account: source.key, enabled: true, expectedRevision: status.configRevision }, 409)).error, "binding_replaced");
+  assert.equal((await f.control("queue", { account: source.key, action: "list" })).held.length, 1);
+  assert.equal((await f.control("queue", { account: source.key, action: "retry", job: old.held[0].id }, 409)).error, "binding_replaced");
+  assert.equal((await f.control("rollback", { action: "prepare" }, 409)).error, "rollback_pending_jobs");
+  assert.deepEqual(await Promise.all([readFile(path), readFile(join(bindingDir(f, source.key), "state.json"))]), files);
+});
+
+test("a different or missing scanner ID cannot recover an expired binding", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  for (const scanner of [friend, undefined, ""]) {
+    f.confirmation.ilink_user_id = scanner;
+    const login = await scanForRebind(f);
+    assert.equal(login.status, "failed");
+    assert.equal(login.error, "renew_account_mismatch");
+    assert.equal(login.replaced, undefined);
+  }
+  assert.deepEqual((await f.control("status")).accounts.map(a => a.key), [f.saved.key]);
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+});
+
+test("a replacement is refused while another binding for the same owner is enabled", testOptions, async (t) => {
+  const f = await expiredBinding(t, { otherOwner: owner });
+  const login = await scanForRebind(f);
+  assert.equal(login.status, "failed");
+  assert.equal(login.error, "rebind_owner_already_active");
+  assert.equal(login.replaced, undefined);
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+});
+
+test("new binding activation never overwrites a target that has acquired local state", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const collision = bindingDir(f, newBindingKey);
+  const scan = delayNextQrConfirmation(f);
+  let before;
+  try {
+    await f.control("login", { account: f.saved.key });
+    await scan.entered;
+    initializeAccountInbox(f.privateHome, newBindingKey);
+    saveAccountState(f.privateHome, newBindingKey, { ...loadAccountState(f.privateHome, newBindingKey), cursor: "already-in-use" });
+    before = await readFile(join(collision, "state.json"));
+  } finally {
+    scan.release();
+  }
+  assert.equal((await finishedScan(f)).error, "rebind_target_exists");
+  assert.equal(fs.existsSync(join(collision, "account.json")), false);
+  assert.deepEqual(await readFile(join(collision, "state.json")), before);
+  assert.equal((await scanForRebind(f)).error, "rebind_target_exists");
+});
+
+test("a new binding cannot reuse an existing media directory", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const media = accountMediaDir(f.privateHome, newBindingKey);
+  await mkdir(media, { recursive: true });
+  await writeFile(join(media, "existing-attachment"), "keep original");
+  assert.equal((await scanForRebind(f)).error, "rebind_target_exists");
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+  assert.equal(await readFile(join(media, "existing-attachment"), "utf8"), "keep original");
+});
+
+test("automatic replacement refuses a source configuration changed during the scan", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const scan = delayNextQrConfirmation(f);
+  try {
+    await f.control("login", { account: f.saved.key });
+    await scan.entered;
+    await f.configure({ allowFrom: [] });
+  } finally {
+    scan.release();
+  }
+  assert.equal((await finishedScan(f)).error, "account_config_changed");
+  const status = await f.control("status");
+  assert.equal(status.login.status, "failed");
+  assert.deepEqual(status.accounts[0].allowFrom, []);
+  assert.equal(status.accounts[0].enabled, false);
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+});
+
+test("a confirmation for a superseded rescan cannot remove an expired binding", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const scan = delayNextQrConfirmation(f);
+  try {
+    const first = await f.control("login", { account: f.saved.key });
+    await scan.entered;
+    f.qrReply = () => ({ status: "wait" });
+    const second = await f.control("login", { account: f.saved.key });
+    assert.notEqual(first.challengeId, second.challengeId);
+    scan.release();
+    const status = await f.control("status");
+    assert.equal(status.login.status, "wait");
+    assert.equal(status.login.challengeId, second.challengeId);
+  } finally {
+    scan.release();
+  }
+  assert.deepEqual(await readdir(join(f.privateHome, "accounts")), [f.saved.key]);
+});
+
+test("rollback preparation cancels an unconfirmed rescan", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const scan = delayNextQrConfirmation(f);
+  try {
+    await f.control("login", { account: f.saved.key });
+    await scan.entered;
+    const frozen = await f.control("rollback", { action: "prepare" });
+    assert.equal(frozen.rollbackPrepared, true);
+    assert.equal(frozen.login.status, "cancelled");
+    assert.equal((await f.control("login", { account: f.saved.key }, 409)).error, "rollback_prepared");
+  } finally {
+    scan.release();
+  }
+  await f.control("rollback", { action: "cancel" });
+  assert.equal((await f.control("status")).login.status, "cancelled");
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+});
+
 test("a new QR enrollment starts receiving without a legacy cutover", testOptions, async (t) => {
   const f = await fixture(t, [], { accountExists: false });
   await f.start();
@@ -681,15 +1039,18 @@ test("mixed legacy running and sending jobs drain before cutover without reopeni
   assert.deepEqual(f.state().routes, routes);
 });
 
-async function failDirectorySync(f, times, action, path = join(f.privateHome, "accounts", f.saved.key)) {
+async function failDirectorySync(f, times, action, path = join(f.privateHome, "accounts", f.saved.key), skip = 0) {
   const directory = fs.statSync(path);
   const original = fs.fsyncSync;
   let failures = 0;
   fs.fsyncSync = (fd) => {
     const st = fs.fstatSync(fd);
     if (st.isDirectory() && st.dev === directory.dev && st.ino === directory.ino && failures < times) {
-      failures++;
-      throw Object.assign(new Error("injected directory fsync EIO"), { code: "EIO" });
+      if (skip > 0) skip--;
+      else {
+        failures++;
+        throw Object.assign(new Error("injected directory fsync EIO"), { code: "EIO" });
+      }
     }
     return original(fd);
   };
@@ -700,6 +1061,315 @@ async function failDirectorySync(f, times, action, path = join(f.privateHome, "a
     fs.fsyncSync = original;
   }
 }
+
+test("a failed pre-commit staging write leaves the old binding intact and the same target retryable", {
+  ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,
+}, async (t) => {
+  const f = await expiredBinding(t);
+  const oldDir = bindingDir(f, f.saved.key);
+  const oldAccount = await readFile(join(oldDir, "account.json"));
+  const oldInbox = await readFile(join(oldDir, "state.json"));
+  const oldMedia = join(accountMediaDir(f.privateHome, f.saved.key), "keep.txt");
+  writePrivateBytes(oldMedia, "must survive an unsuccessful save");
+  const sync = fs.fsyncSync;
+  let failedStage = false;
+  fs.fsyncSync = fd => {
+    if (!failedStage && fs.fstatSync(fd).isDirectory() && replacementFiles(f).some(name => name.endsWith(".stage"))) {
+      failedStage = true;
+      throw Object.assign(new Error("injected staging directory fsync EIO"), { code: "EIO" });
+    }
+    return sync(fd);
+  };
+  try {
+    const failed = await scanForRebind(f);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.error, "rebind_prepare_failed");
+  } finally {
+    fs.fsyncSync = sync;
+  }
+  assert.ok(failedStage);
+  const status = await f.control("status");
+  assert.equal(status.login.status, "failed");
+  assert.equal(status.login.replaced, undefined);
+  assert.deepEqual(status.accounts.map(a => a.key), [f.saved.key]);
+  assert.equal(status.archivedAccounts, undefined);
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+  assert.equal(status.replacements, undefined);
+  assert.ok(f.polls.every(p => p.token !== "Bearer renewed-token"));
+  assert.deepEqual(await readFile(join(oldDir, "account.json")), oldAccount);
+  assert.deepEqual(await readFile(join(oldDir, "state.json")), oldInbox);
+  assert.equal(await readFile(oldMedia, "utf8"), "must survive an unsuccessful save");
+  assert.equal((await scanForRebind(f)).replaced, true);
+  assert.equal(f.qrCodes, 2);
+  await until(() => !replacementFiles(f).length, "temporary staging data to be removed");
+});
+
+test("a visible intent after fsync failure is retried without rescanning or activating the target early", {
+  ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,
+}, async (t) => {
+  const f = await expiredBinding(t);
+  const oldDir = bindingDir(f, f.saved.key);
+  const oldBytes = await readFile(join(oldDir, "account.json"));
+  assert.equal(await failDirectorySync(f, 2, async () => {
+    await f.control("login", { account: f.saved.key });
+    const waiting = await until(async () => {
+      const status = await f.control("status");
+      return status.login?.error === "rebind_save_unconfirmed" && status;
+    }, "unconfirmed intent");
+    assert.equal(waiting.login.status, "replacing");
+    assert.equal(waiting.login.replaced, undefined);
+    assert.equal(waiting.replacements[0].status, "recovering");
+    assert.deepEqual(waiting.accounts.map(a => a.key), [f.saved.key]);
+    assert.deepEqual(await readFile(join(oldDir, "account.json")), oldBytes);
+    assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+    assert.ok(f.polls.every(p => p.token !== "Bearer renewed-token"));
+    assert.equal((await f.control("login", { account: f.saved.key }, 409)).error, "rebind_in_progress");
+  }, accountRoot(f), 1), 2); // The staging directory name is already durable.
+  assert.equal((await finishedScan(f)).replaced, true);
+  assert.equal(f.qrCodes, 1);
+  assert.deepEqual(replacementFiles(f), []);
+});
+
+test("startup resumes a replacement after publish was visible but directory sync failed", {
+  ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,
+}, async (t) => {
+  const f = await expiredBinding(t);
+  const oldMedia = join(accountMediaDir(f.privateHome, f.saved.key), "old.txt");
+  writePrivateBytes(oldMedia, "fixture original attachment");
+  assert.equal(await failDirectorySync(f, 1, async () => {
+    await f.control("login", { account: f.saved.key });
+    const waiting = await until(async () => {
+      const status = await f.control("status");
+      return status.login?.error === "rebind_save_unconfirmed" && status;
+    }, "a visible but unconfirmed publish");
+    assert.equal(waiting.login.status, "replacing");
+    assert.equal(waiting.accounts.find(a => a.key === newBindingKey).running, false);
+    assert.equal(await readFile(oldMedia, "utf8"), "fixture original attachment");
+    assert.ok(f.polls.every(p => p.token !== "Bearer renewed-token"));
+    await f.stop();
+  }, accountRoot(f), 3), 1); // Skip staging, intent commit and the pre-publish resync.
+  assert.equal(fs.existsSync(bindingDir(f, f.saved.key)), true);
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), true);
+  await f.start();
+  const done = await until(async () => {
+    const status = await f.control("status");
+    return !status.replacements && status;
+  }, "replacement recovery on startup");
+  assert.deepEqual(done.accounts.map(a => a.key), [newBindingKey]);
+  assert.equal(done.accounts[0].receiving, true);
+  assert.equal(fs.existsSync(oldMedia), false);
+  assert.deepEqual(replacementFiles(f), []);
+  assert.equal(f.qrCodes, 1);
+});
+
+test("a staging parent sync failure cannot leave a committed intent or block another scan", {
+  ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,
+}, async (t) => {
+  const f = await expiredBinding(t);
+  assert.equal(await failDirectorySync(f, 1, async () => {
+    const login = await scanForRebind(f);
+    assert.equal(login.status, "failed");
+    assert.equal(login.error, "rebind_prepare_failed");
+    assert.equal(fs.existsSync(bindingDir(f, f.saved.key)), true);
+    assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+    assert.ok(replacementFiles(f).every(name => name.endsWith(".stage")));
+  }, accountRoot(f)), 1);
+  assert.equal((await scanForRebind(f)).replaced, true);
+  await until(() => !replacementFiles(f).length, "staging directories to be cleared");
+});
+
+test("a staged replacement with a committed intent survives restart before publish", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  await f.stop();
+  const tx = stageFixtureReplacement(f);
+  const off = JSON.parse(await cli["wechat:status"].run());
+  assert.equal(off.serviceRunning, false);
+  assert.deepEqual(off.replacements, [{ sourceKey: tx.sourceKey, targetKey: tx.targetKey, status: "pending_restart" }]);
+  assert.ok(replacementFiles(f).includes(`${tx.id}.stage`));
+  assert.equal(fs.existsSync(bindingDir(f, f.saved.key)), true);
+  assert.equal(fs.existsSync(bindingDir(f, newBindingKey)), false);
+  await f.start();
+  await until(() => f.polls.some(p => p.token === "Bearer renewed-token"), "a resumed target's first poll");
+  await until(() => !replacementFiles(f).length, "recovered deletion");
+  assert.equal(fs.existsSync(bindingDir(f, f.saved.key)), false);
+  assert.equal(f.qrCodes, 0);
+});
+
+test("replacement recovers when the service process exits immediately after publishing the target", {
+  ...testOptions, skip: process.platform === "win32" ? "directory fsync is not used on Windows" : false,
+}, async (t) => {
+  const f = await expiredBinding(t);
+  await f.stop();
+  stageFixtureReplacement(f);
+  const oldFile = join(accountMediaDir(f.privateHome, f.saved.key), "old.txt");
+  writePrivateBytes(oldFile, "old data before detachment");
+  const preload = join(f.privateHome, "fixture-exit-after-publish.mjs");
+  await writeFile(preload, `
+    import fs from "node:fs";
+    const root = fs.statSync(${JSON.stringify(accountRoot(f))});
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = fd => {
+      sync(fd);
+      const st = fs.fstatSync(fd);
+      if (st.dev === root.dev && st.ino === root.ino
+        && fs.existsSync(${JSON.stringify(bindingDir(f, newBindingKey))})
+        && fs.existsSync(${JSON.stringify(bindingDir(f, f.saved.key))})) process.exit(73);
+    };
+  `);
+  const child = await f.startProcess(preload);
+  const exit = child.exitCode === null && child.signalCode === null
+    ? await once(child, "exit") : [child.exitCode, child.signalCode];
+  assert.deepEqual(exit, [73, null]);
+  assert.equal(await readFile(oldFile, "utf8"), "old data before detachment");
+  assert.ok(f.polls.every(p => p.token !== "Bearer renewed-token"));
+  await f.start();
+  await until(() => f.polls.some(p => p.token === "Bearer renewed-token"), "the published replacement after process exit");
+  await until(() => !replacementFiles(f).length, "old data cleanup after process exit");
+  assert.equal(fs.existsSync(bindingDir(f, f.saved.key)), false);
+  assert.equal(fs.existsSync(oldFile), false);
+  assert.equal(f.qrCodes, 0);
+});
+
+test("startup finishes partial detachment without losing the old media before recovery", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  await f.stop();
+  const tx = stageFixtureReplacement(f);
+  const oldMedia = join(accountMediaDir(f.privateHome, f.saved.key), "old.txt");
+  writePrivateBytes(oldMedia, "media still at its live path");
+  fs.renameSync(join(accountRoot(f), `${tx.id}.stage`), bindingDir(f, newBindingKey));
+  fs.renameSync(bindingDir(f, f.saved.key), join(accountRoot(f), `${tx.id}.old`));
+  assert.equal(await readFile(oldMedia, "utf8"), "media still at its live path");
+  await f.start();
+  await until(() => !replacementFiles(f).length, "partial detachment recovery");
+  assert.equal(fs.existsSync(oldMedia), false);
+  assert.equal((await f.control("status")).accounts[0].key, newBindingKey);
+  assert.equal(f.qrCodes, 0);
+});
+
+test("startup discards only uncommitted staging names, not existing target state", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  await f.stop();
+  const tx = stageFixtureReplacement(f);
+  fs.renameSync(join(accountRoot(f), `${tx.id}.json`), join(accountRoot(f), `${tx.id}.json.${"a".repeat(16)}.tmp`));
+  initializeAccountInbox(f.privateHome, newBindingKey);
+  const liveFile = join(bindingDir(f, newBindingKey), "state.json");
+  const existing = await readFile(liveFile);
+  const off = JSON.parse(await cli["wechat:status"].run());
+  assert.equal(off.replacements, undefined);
+  assert.ok(replacementFiles(f).includes(`${tx.id}.stage`), "offline status must be read-only");
+  await f.start();
+  await until(() => !replacementFiles(f).length, "abandoned staging cleanup");
+  assert.deepEqual(await readFile(liveFile), existing);
+  assert.equal((await scanForRebind(f)).error, "rebind_target_exists");
+  assert.equal(fs.existsSync(bindingDir(f, f.saved.key)), true);
+});
+
+for (const conflict of ["changed configuration", "new held work"]) {
+  test(`startup preserves the old binding and fences the target after ${conflict}`, testOptions, async (t) => {
+    const f = await expiredBinding(t);
+    await f.stop();
+    const tx = stageFixtureReplacement(f);
+    fs.renameSync(join(accountRoot(f), `${tx.id}.stage`), bindingDir(f, newBindingKey));
+    const oldDir = bindingDir(f, f.saved.key);
+    if (conflict === "changed configuration") {
+      // A different credential under the same editor revision must also
+      // block recovery.
+      const acct = readPrivate(join(oldDir, "account.json"));
+      writePrivate(join(oldDir, "account.json"), { ...acct, token: "changed-local-token" }, true);
+    } else {
+      saveAccountState(f.privateHome, f.saved.key, {
+        ...f.state(),
+        held: [{ id: "fixture-job", senderId: owner, status: "sending", chunks: [{ text: "old", clientId: "old" }] }],
+      });
+    }
+    const oldMedia = join(accountMediaDir(f.privateHome, f.saved.key), "keep.txt");
+    writePrivateBytes(oldMedia, "preserve on conflict");
+    const before = await Promise.all([readFile(join(oldDir, "account.json")), readFile(join(oldDir, "state.json"))]);
+    await f.start();
+    const status = await f.control("status");
+    assert.equal(status.replacements[0].error, "rebind_recovery_conflict");
+    assert.equal(status.accounts.find(a => a.key === newBindingKey).running, false);
+    assert.ok(f.polls.every(p => p.token !== "Bearer renewed-token"));
+    assert.deepEqual(await Promise.all([readFile(join(oldDir, "account.json")), readFile(join(oldDir, "state.json"))]), before);
+    assert.equal(await readFile(oldMedia, "utf8"), "preserve on conflict");
+    assert.equal((await f.control("logout", { account: f.saved.key }, 409)).error, "rebind_in_progress");
+    assert.equal((await f.control("rollback", { action: "prepare" }, 409)).error, "rebind_in_progress");
+  });
+}
+
+test("old-media purge does not block iLink polling, replies or control requests", testOptions, async (t) => {
+  const f = await expiredBinding(t, { otherOwner: "other-owner@im.wechat" });
+  writePrivateBytes(join(accountMediaDir(f.privateHome, f.saved.key), "old.txt"), "fixture old media");
+  const originalRm = fs.promises.rm;
+  const release = deferred();
+  let purged;
+  fs.promises.rm = async (path, options) => {
+    if (String(path).startsWith(join(f.privateHome, "media", ".rebind-"))) {
+      purged = path;
+      await release.promise;
+    }
+    return originalRm(path, options);
+  };
+  try {
+    await f.control("login", { account: f.saved.key });
+    await until(() => purged, "asynchronous media cleanup to start");
+    const waiting = await f.control("status");
+    assert.equal(waiting.login.status, "replacing");
+    assert.equal(waiting.login.replaced, undefined);
+    assert.equal(waiting.replacements[0].status, "cleanup");
+    assert.equal(waiting.accounts.find(a => a.key === newBindingKey).receiving, true);
+    assert.equal(waiting.accounts.some(a => a.key === f.saved.key), false);
+    assert.equal(fs.existsSync(purged), true);
+    const incoming = { ...message(77, "other account reply", "other-owner@im.wechat"), to_user_id: "other-binding" };
+    f.batch("other-cursor", "other-advanced", incoming);
+    await until(() => loadAccountState(f.privateHome, accountKey("other-binding")).dedupeIds.includes(`${incoming.from_user_id}:77`),
+      "unrelated account to settle its reply during cleanup");
+    assert.deepEqual(f.sends.map(m => [m.token, m.item_list[0].text_item.text]), [["Bearer other-token", "other account reply"]]);
+    assert.equal((await f.control("status")).login.status, "replacing");
+  } finally {
+    fs.promises.rm = originalRm;
+    release.resolve();
+  }
+  assert.equal((await finishedScan(f)).replaced, true);
+  assert.equal(fs.existsSync(purged), false);
+  assert.deepEqual(replacementFiles(f), []);
+});
+
+test("a cleanup write error cannot report success and is retried at startup", testOptions, async (t) => {
+  const f = await expiredBinding(t);
+  const oldMedia = join(accountMediaDir(f.privateHome, f.saved.key), "old.txt");
+  writePrivateBytes(oldMedia, "retry media removal");
+  const originalRm = fs.promises.rm;
+  let failedPath;
+  fs.promises.rm = async (path, options) => {
+    if (String(path).startsWith(join(f.privateHome, "media", ".rebind-"))) {
+      failedPath = path;
+      throw Object.assign(new Error("fixture cleanup EIO"), { code: "EIO" });
+    }
+    return originalRm(path, options);
+  };
+  try {
+    await f.control("login", { account: f.saved.key });
+    const status = await until(async () => {
+      const current = await f.control("status");
+      return current.replacements?.[0]?.error === "rebind_remove_unconfirmed" && current;
+    }, "cleanup error to surface");
+    assert.equal(status.login.status, "replacing");
+    assert.equal(status.login.replaced, undefined);
+    assert.equal(status.replacements[0].status, "cleanup");
+    assert.equal(status.accounts.find(a => a.key === newBindingKey).receiving, true);
+    assert.equal(await readFile(join(failedPath, "old.txt"), "utf8"), "retry media removal");
+    await f.stop();
+  } finally {
+    fs.promises.rm = originalRm;
+  }
+  await f.start();
+  await until(() => !replacementFiles(f).length, "cleanup retry on startup");
+  assert.equal(fs.existsSync(failedPath), false);
+  assert.equal(fs.existsSync(bindingDir(f, f.saved.key)), false);
+  assert.equal((await f.control("status")).accounts[0].key, newBindingKey);
+  assert.equal(f.qrCodes, 1);
+});
 
 async function failDisableAfterRename(f) {
   assert.equal(await failDirectorySync(f, 1, async () => {
@@ -1234,6 +1904,36 @@ test("a stale editor cannot restore revoked access, even after a service restart
   await until(() => f.state().dedupeIds.includes(`${owner}:2`), "the owner reply");
   assert.equal(f.triggers.length, 1);
   assert.deepEqual(f.sends.map((m) => m.to_user_id), [owner]);
+});
+
+test("a server message ID receipt settles a saved reply without replaying acknowledged chunks or held work", testOptions, async (t) => {
+  const f = await fixture(t);
+  const jobId = `${owner}:1`;
+  const st = f.state();
+  st.pending.push({
+    id: jobId, senderId: owner, status: "sending", attempts: 7,
+    chunks: [
+      { clientId: "already-confirmed", text: "first", sent: true },
+      { clientId: "awaiting-receipt", text: "last", sent: false },
+    ],
+  });
+  st.held.push({
+    id: `${owner}:2`, senderId: owner, status: "sending", attempts: 8,
+    lastError: "ilink_send_unconfirmed", deliveryUncertain: true,
+    chunks: [{ clientId: "old-held", text: "unrelated held reply", sent: false }],
+  });
+  saveAccountState(f.privateHome, f.saved.key, st);
+  const previousHeld = f.state().held;
+
+  f.sendResult = () => ({ raw: '{"message_id":18446744073709551615}' });
+  await f.start();
+  await until(() => f.state().pending.length === 0, "the saved job to settle");
+  const settled = f.state();
+  assert.deepEqual(settled.dedupeIds, [jobId]);
+  assert.deepEqual(settled.held, previousHeld);
+  assert.deepEqual(settled.failed, []);
+  assert.deepEqual(f.sends.map(m => m.client_id), ["awaiting-receipt"]);
+  assert.deepEqual(f.triggers, []);
 });
 
 test("an unconfirmed send is held with chunk progress and retried using the same client ID", testOptions, async (t) => {

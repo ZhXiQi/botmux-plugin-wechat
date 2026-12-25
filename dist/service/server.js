@@ -12,20 +12,26 @@ import {
   accountKey,
   accountMediaDir,
   accountStatus,
+  assertReplaceableAccount,
   configRevision,
   dashboardApiUrl,
   dashboardToken,
   deleteAccount,
+  detachReplacedBinding,
   initializeAccountInbox,
   isRollbackPrepared,
+  isSessionExpiredError,
   listAccounts,
+  listBindingReplacements,
   loadAccount,
   loadAccountState,
+  purgeReplacedBinding,
   saveAccount,
   saveAccountState,
   scanAccounts,
   secureDir,
   setRollbackPrepared,
+  stageBindingReplacement,
   syncAccountStateDirectory,
   syncPrivateDirectory,
   writePrivate,
@@ -62,6 +68,7 @@ const MAX_CORE_RESPONSE_BYTES = 8 * 1024 * 1024;
 const QR_LIFETIME_MS = 5 * 60 * 1000;
 const MAX_QR_CODES = 3;
 const MAX_QR_REDIRECTS = 3;
+const REPLACEMENT_RETRY_MS = 2000;
 const TURN_FAILED_NOTICE = "本轮任务未能完成。请在 Botmux 控制台确认执行状态后再决定是否重试。";
 
 function log(event, extra = {}) {
@@ -147,11 +154,6 @@ function isAllowed(acct, senderId) {
   return Array.isArray(acct.allowFrom) && acct.allowFrom.includes(senderId);
 }
 
-function isSessionExpiredError(err) {
-  const msg = String(err?.message || err);
-  return /^ilink_(?:getupdates|send)_(?:ret|err)_-14$/.test(msg);
-}
-
 function pauseAccountOnExpired(acctKey, reason, signal, jobId) {
   const acct = activeAccount(acctKey, signal);
   if (!acct) return;
@@ -170,6 +172,8 @@ function pauseAccountOnExpired(acctKey, reason, signal, jobId) {
 
 const runners = new Map();
 const workingByAccount = new Map();
+const replacements = new Map();
+let replacementTimer, replacementRecoveryActive = false;
 let activeLogin = null;
 let rollbackPrepared = false;
 let rollbackDurable = false;
@@ -816,7 +820,7 @@ function startRunner(acct) {
 
 function reconcileAccountRunner(acct, { syncedInbox = false } = {}) {
   const { key } = acct;
-  if (rollbackPrepared || !acct.enabled || !acct.token || !acct.botId) {
+  if (rollbackPrepared || replacementTargetBlocked(key) || acct.replacedBy || !acct.enabled || !acct.token || !acct.botId) {
     stopRunner(key);
     return;
   }
@@ -841,13 +845,100 @@ function reconcileRunners() {
   for (const key of runners.keys()) if (!desired.has(key)) stopRunner(key);
 }
 
-function finishQrLogin(login, status, error = null) {
-  login.status = status;
-  login.error = error;
+function replacementInvolves(key, tx) {
+  return key === tx.sourceKey || key === tx.targetKey;
+}
+
+function replacementTargetBlocked(key) {
+  return [...replacements.values()].some(tx => !tx.detached && tx.targetKey === key);
+}
+
+function assertReplacementIdle(key) {
+  if ([...replacements.values()].some(tx => replacementInvolves(key, tx))) {
+    throw new ControlRequestError(409, "rebind_in_progress");
+  }
+}
+
+function scheduleReplacementRetry() {
+  if (replacementTimer || !replacementRecoveryActive || rollbackPrepared
+    || ![...replacements.values()].some(tx => !tx.busy)) return;
+  replacementTimer = setTimeout(() => {
+    replacementTimer = undefined;
+    resumeBindingReplacements();
+  }, REPLACEMENT_RETRY_MS);
+  replacementTimer.unref();
+}
+
+function resumeBindingReplacements() {
+  for (const tx of replacements.values()) void recoverBindingReplacement(tx);
+}
+
+function stopReplacementRecovery() {
+  replacementRecoveryActive = false;
+  clearTimeout(replacementTimer);
+  replacementTimer = undefined;
+}
+
+async function recoverBindingReplacement(tx) {
+  if (!replacementRecoveryActive || rollbackPrepared || tx.busy) return;
+  tx.busy = true;
+  try {
+    if (!tx.detached) {
+      const target = detachReplacedBinding(PRIVATE_HOME, tx.id, {
+        published() { tx.published = true; },
+        fence(key) {
+          // An ACK buffered before the expiry pause must not reach a later
+          // enrollment at the same key.
+          stopRunner(key);
+          workingByAccount.delete(key);
+        },
+      });
+      tx.detached = true;
+      // A recovered cleanup marker may outlive the target's original config.
+      // Reconcile only the exact live key, never the account-ID fallback.
+      try {
+        const saved = target ?? listAccounts(PRIVATE_HOME).find(a => a.key === tx.targetKey);
+        if (saved) {
+          if (tx.login) tx.login.accountId = saved.accountId;
+          reconcileAccountRunner(saved, { syncedInbox: Boolean(target) });
+        }
+      } catch (err) {
+        const runner = runners.get(tx.targetKey);
+        if (runner) runnerError(tx.targetKey, runner, err);
+      }
+    }
+    tx.error = null;
+    if (tx.login) tx.login.error = null;
+    await purgeReplacedBinding(PRIVATE_HOME, tx.id);
+    replacements.delete(tx.id);
+    if (tx.login) {
+      tx.login.replaced = true;
+      finishQrLogin(tx.login, "confirmed");
+    }
+  } catch (err) {
+    const error = err instanceof AccountStorageError && err.message !== "rebind_remove_unconfirmed"
+      ? "rebind_recovery_conflict"
+      : (tx.published || tx.detached ? "rebind_remove_unconfirmed" : "rebind_save_unconfirmed");
+    if (tx.error !== error) log("binding_replacement_waiting", { error });
+    tx.error = error;
+    if (tx.login) tx.login.error = error;
+  } finally {
+    tx.busy = false;
+    scheduleReplacementRetry();
+  }
+}
+
+function clearQrChallenge(login) {
   login.qrcode = login.qrUrl = login.qrDataUrl = null;
   login.challengeId = null;
   login.verifyCode = "";
   login.verifying = false;
+}
+
+function finishQrLogin(login, status, error = null) {
+  login.status = status;
+  login.error = error;
+  clearQrChallenge(login);
   clearTimeout(login.timer);
   login.ac.abort();
 }
@@ -887,11 +978,54 @@ async function refreshQr(login) {
   login.status = "wait";
 }
 
-function saveQrCredentials(login, st) {
-  if (typeof st.bot_token !== "string" || !st.bot_token || typeof st.ilink_bot_id !== "string" || !st.ilink_bot_id
+function replaceExpiredBinding(login, source, st) {
+  if (!source || source.key !== login.accountKey || configRevision(source) !== login.sourceRevision) {
+    throw new Error("account_config_changed");
+  }
+  const scannerId = st.ilink_user_id;
+  if (login.expectedRevision || login.baseUrl !== undefined
+    || !source.botId?.trim() || !scannerId?.trim() || scannerId !== source.ownerUserId) {
+    throw new Error("renew_account_mismatch");
+  }
+  assertReplaceableAccount(PRIVATE_HOME, source);
+  if (listAccounts(PRIVATE_HOME).some(a => a.enabled && a.ownerUserId === scannerId)) {
+    throw new Error("rebind_owner_already_active");
+  }
+  const baseUrl = ilinkBaseUrl(st.baseurl || login.pollBase, {
+    allowLoopback: new URL(login.qrBase).protocol === "http:",
+  });
+  let tx;
+  try {
+    tx = stageBindingReplacement(PRIVATE_HOME, source, {
+      accountId: st.ilink_bot_id, ownerUserId: scannerId, token: st.bot_token, baseUrl,
+      botId: source.botId, apiUrl: source.apiUrl, allowFrom: [],
+      enabled: true, pausedByExpiry: false, loggedInAt: Date.now(),
+    });
+  } catch (err) {
+    if (err instanceof AccountStorageError && ["rebind_target_exists", "rebind_prepare_failed"].includes(err.message)) throw err;
+    throw new Error("rebind_save_unconfirmed");
+  }
+  // The QR has been consumed; the durable transaction is no longer subject
+  // to that QR's expiry, or to cancellation by a different account's scan.
+  finishQrLogin(login, "replacing");
+  tx.login = login;
+  replacements.set(tx.id, tx);
+  void recoverBindingReplacement(tx);
+}
+
+function completeQrScan(login, st) {
+  if (typeof st.bot_token !== "string" || !st.bot_token.trim() || typeof st.ilink_bot_id !== "string" || !st.ilink_bot_id.trim()
     || (st.ilink_user_id !== undefined && typeof st.ilink_user_id !== "string")) throw new Error("qr_incomplete_credentials");
-  const previous = loadAccount(PRIVATE_HOME, st.ilink_bot_id);
-  if (login.accountKey && previous?.key !== login.accountKey) throw new Error("renew_account_mismatch");
+  assertReplacementIdle(login.accountKey);
+  assertReplacementIdle(accountKey(st.ilink_bot_id));
+  const previous = loadAccount(PRIVATE_HOME, login.accountKey ?? st.ilink_bot_id);
+  assertReplacementIdle(previous?.key);
+  if (previous?.replacedBy) throw new Error("binding_replaced");
+  if (login.accountKey && (previous?.key !== login.accountKey || previous.accountId !== st.ilink_bot_id)) {
+    // A changed iLink ID never enters the existing account's renewal path.
+    replaceExpiredBinding(login, previous, st);
+    return;
+  }
   if (!login.accountKey && previous) throw new Error("renew_account_required");
   if (login.expectedRevision && configRevision(previous) !== login.expectedRevision) throw new Error("account_config_changed");
   const ownerUserId = st.ilink_user_id || previous?.ownerUserId || "";
@@ -923,6 +1057,7 @@ function saveQrCredentials(login, st) {
   }
   login.accountId = saved.accountId;
   reconcileRunners();
+  finishQrLogin(login, "confirmed");
 }
 
 async function pollQrLogin(login) {
@@ -949,8 +1084,7 @@ async function pollQrLogin(login) {
         if (code) login.error = "qr_incorrect_code";
         else if (login.error !== "qr_incorrect_code") login.error = null;
       } else if (status === "confirmed") {
-        saveQrCredentials(login, st);
-        finishQrLogin(login, "confirmed");
+        completeQrScan(login, st);
         return;
       } else if (status === "scaned_but_redirect") {
         if (++login.redirects > MAX_QR_REDIRECTS) throw new Error("qr_too_many_redirects");
@@ -992,24 +1126,28 @@ function publicLogin(login) {
     accountId: login.accountId,
     error: login.error,
     verifying: login.verifying || Boolean(login.verifyCode),
+    ...(login.replaced ? { replaced: true } : {}),
   };
 }
 
 async function startQrLogin({ account, botId, allowFrom, enabled, baseUrl }) {
   const bound = account === undefined ? null : loadAccount(PRIVATE_HOME, account);
-  if (account !== undefined && !bound) throw new Error("account_not_found");
+  assertReplacementIdle(bound?.key ?? account);
+  if (account !== undefined && !bound) throw new ControlRequestError(404, "account_not_found");
+  if (bound?.replacedBy) throw new ControlRequestError(409, "binding_replaced");
   if (botId !== undefined && typeof botId !== "string") throw new Error("invalid_bot_id");
   if (allowFrom !== undefined && (!Array.isArray(allowFrom) || allowFrom.some((s) => typeof s !== "string"))) {
     throw new Error("invalid_allow_from");
   }
   if (enabled !== undefined && typeof enabled !== "boolean") throw new Error("invalid_enabled");
   const qrBase = ilinkBaseUrl(baseUrl || bound?.baseUrl || DEFAULT_ILINK_BASE_URL, { allowLoopback: true });
+  const sourceRevision = bound ? configRevision(bound) : null;
   const login = {
     qrBase, baseUrl, qrcode: null, qrUrl: null, qrDataUrl: null, pollBase: qrBase,
     status: "wait", codes: 0, redirects: 0,
-    accountKey: bound?.key,
+    accountKey: bound?.key, sourceRevision,
     expectedRevision: bound && (botId !== undefined || allowFrom !== undefined || enabled !== undefined)
-      ? configRevision(bound) : null,
+      ? sourceRevision : null,
     botId: botId?.trim(),
     allowFrom: allowFrom === undefined ? undefined : [...new Set(allowFrom.map((s) => s.trim()).filter(Boolean))],
     enabled,
@@ -1068,24 +1206,28 @@ function sendJson(res, code, data) {
   res.end(JSON.stringify(data));
 }
 
+function liveAccountStatus(a) {
+  const runner = runners.get(a.key);
+  return accountStatus(PRIVATE_HOME, a, {
+    running: Boolean(a.enabled && runner && sameRunnerBinding(a, runner)),
+    receiving: runner?.receiving,
+    lastPollAt: runner?.lastPollAt,
+  });
+}
+
 function redactedStatus() {
   const { accounts, unavailable } = scanAccounts(PRIVATE_HOME);
   return {
     ok: true,
-    accounts: [
-      ...accounts.map((a) => {
-        const runner = runners.get(a.key);
-        return accountStatus(PRIVATE_HOME, a, {
-          running: Boolean(a.enabled && runner && sameRunnerBinding(a, runner)),
-          receiving: runner?.receiving,
-          lastPollAt: runner?.lastPollAt,
-        });
-      }),
-      ...unavailable,
-    ],
+    accounts: [...accounts.map(liveAccountStatus), ...unavailable],
     rollbackPrepared,
     rollbackDurable,
     login: publicLogin(activeLogin),
+    ...(replacements.size ? { replacements: [...replacements.values()].map(tx => ({
+      sourceKey: tx.sourceKey, targetKey: tx.targetKey,
+      status: tx.detached ? "cleanup" : "recovering",
+      ...(tx.error ? { error: tx.error } : {}),
+    })) } : {}),
   };
 }
 
@@ -1117,7 +1259,8 @@ export function createServer() {
       const body = await readBody(req);
       if (req.method === "POST" && url.pathname === "/control/rollback") {
         if (body.action === "prepare") {
-          const statuses = redactedStatus().accounts;
+          if (replacements.size) return sendJson(res, 409, { error: "rebind_in_progress" });
+          const { accounts: statuses } = redactedStatus();
           const unavailable = statuses.filter((a) => a.storageError);
           if (unavailable.length) {
             return sendJson(res, 409, { error: "rollback_unreadable_accounts", accounts: unavailable.map((a) => a.key) });
@@ -1142,7 +1285,8 @@ export function createServer() {
             if (unavailable.length) {
               return sendJson(res, 409, { error: "rollback_unreadable_accounts", accounts: unavailable.map((a) => a.key) });
             }
-            const snapshots = accounts.map((acct) => ({ key: acct.key, st: loadAccountState(PRIVATE_HOME, acct.key) }));
+            const snapshots = accounts.filter(acct => !acct.replacedBy && !replacementTargetBlocked(acct.key))
+              .map(acct => ({ key: acct.key, st: loadAccountState(PRIVATE_HOME, acct.key) }));
             for (const { key, st } of snapshots) {
               if (st.inboxVersion !== INBOX_VERSION) continue;
               delete st.inboxVersion;
@@ -1154,6 +1298,7 @@ export function createServer() {
           rollbackPrepared = false;
           rollbackMayHaveRun = false;
           reconcileRunners();
+          resumeBindingReplacements();
         } else {
           return sendJson(res, 400, { error: "invalid_rollback_action" });
         }
@@ -1167,6 +1312,8 @@ export function createServer() {
           return sendJson(res, 200, { ok: true, pending: st.pending.map(taskSummary), held: st.held.map(taskSummary) });
         }
         if (rollbackPrepared) return sendJson(res, 409, { error: "rollback_prepared" });
+        assertReplacementIdle(acct.key);
+        if (acct.replacedBy && body.action === "retry") return sendJson(res, 409, { error: "binding_replaced" });
         if (!["hold", "retry", "discard"].includes(body.action)) return sendJson(res, 400, { error: "invalid_queue_action" });
         const jobs = body.action === "hold" ? st.pending : st.held;
         const job = jobs.find((j) => j.id === body.job);
@@ -1199,6 +1346,8 @@ export function createServer() {
         if (body.reviewed !== true) return sendJson(res, 400, { error: "legacy_cutover_confirmation_required" });
         const acct = loadAccount(PRIVATE_HOME, body.account);
         if (!acct) return sendJson(res, 404, { error: "account_not_found" });
+        assertReplacementIdle(acct.key);
+        if (acct.replacedBy) return sendJson(res, 409, { error: "binding_replaced" });
         const st = loadAccountState(PRIVATE_HOME, acct.key);
         const handled = body.handled ?? [];
         if (!Array.isArray(handled) || handled.length > 1000
@@ -1254,6 +1403,8 @@ export function createServer() {
       if (req.method === "POST" && url.pathname === "/control/configure") {
         const acct = loadAccount(PRIVATE_HOME, body.account);
         if (!acct) return sendJson(res, 404, { error: "account_not_found" });
+        assertReplacementIdle(acct.key);
+        if (acct.replacedBy) return sendJson(res, 409, { error: "binding_replaced" });
         loadAccountState(PRIVATE_HOME, acct.key); // Do not change unreadable accounts.
         if (body.expectedRevision !== configRevision(acct)) return sendJson(res, 409, { error: "account_config_changed" });
         if ((body.botId !== undefined && typeof body.botId !== "string")
@@ -1288,6 +1439,7 @@ export function createServer() {
       if (req.method === "POST" && url.pathname === "/control/logout") {
         const acct = loadAccount(PRIVATE_HOME, body.account);
         if (!acct) return sendJson(res, 404, { error: "account_not_found" });
+        assertReplacementIdle(acct.key);
         const { pending, held } = loadAccountState(PRIVATE_HOME, acct.key);
         if ((pending.length || held.length) && body.discardPending !== true) {
           return sendJson(res, 409, { error: "logout_pending_jobs", pendingCount: pending.length, heldCount: held.length });
@@ -1313,14 +1465,21 @@ export function createServer() {
       // A competing process that cannot bind must not replace the control
       // token of the one already listening. Also record an OS-selected port.
       writePrivate(join(PRIVATE_HOME, "control.json"), { port: server.address().port, token: CONTROL_TOKEN });
+      for (const tx of listBindingReplacements(PRIVATE_HOME, { discardUncommitted: true })) replacements.set(tx.id, tx);
+      replacementRecoveryActive = true;
       reconcileRunners();
+      resumeBindingReplacements();
     } catch (err) {
+      stopReplacementRecovery();
       stopRunners();
       server.close();
       server.emit("error", err);
     }
   });
-  server.once("close", stopRunners);
+  server.once("close", () => {
+    stopReplacementRecovery();
+    stopRunners();
+  });
   return server;
 }
 
@@ -1333,6 +1492,7 @@ const isMain = Boolean(process.argv[1]) && realpathSync(process.argv[1]) === rea
 if (isMain) {
   const server = createServer();
   const stop = () => {
+    stopReplacementRecovery();
     stopRunners();
     server.close(() => process.exit(0));
   };

@@ -44,7 +44,7 @@ export async function saveSettings(api, value) {
     // Forward the editor's revision and explicit logout consent as-is. Do not
     // substitute a fresh revision for an older draft or retry logout forcibly.
     const result = await control(home, action, payload);
-    if (action === "configure" || action === "logout") return { serviceRunning: true, ...result };
+    if (["configure", "logout"].includes(action)) return { serviceRunning: true, ...result };
     return { ok: true, ...(await getSettings(api)) };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };

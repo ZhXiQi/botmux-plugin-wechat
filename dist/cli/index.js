@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { accountStatus, isRollbackPrepared, readPrivate, scanAccounts } from "../core/store.js";
+import { accountStatus, isRollbackPrepared, listBindingReplacements, readPrivate, scanAccounts } from "../core/store.js";
 
 function privateHome() {
   return join(process.env.BOTMUX_PLUGIN_HOME || join(homedir(), ".botmux", "plugins", "wechat"), "private");
@@ -68,15 +68,19 @@ export default {
       } catch {
         const home = privateHome();
         const { accounts, unavailable } = scanAccounts(home);
+        const replacements = listBindingReplacements(home).map(({ sourceKey, targetKey }) => ({
+          sourceKey, targetKey, status: "pending_restart",
+        }));
         return JSON.stringify({
           ok: true, serviceRunning: false, rollbackPrepared: isRollbackPrepared(home),
           accounts: [...accounts.map((a) => accountStatus(home, a)), ...unavailable],
+          ...(replacements.length ? { replacements } : {}),
         }, null, 2);
       }
     },
   },
   "wechat:login": {
-    description: "扫码新增账号，或为已绑定账号续登",
+    description: "扫码新增账号、续登，或自动替换已过期的绑定",
     async run(ctx) {
       const args = ctx?.args || [];
       const { flags, positional } = parseFlags(args);
