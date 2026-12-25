@@ -1,0 +1,99 @@
+name: Publish WeChat v0.1.6
+
+on:
+  push:
+    branches: [release/v0.1.6-publish]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'ZhXiQi/botmux-plugin-wechat' && github.ref == 'refs/heads/release/v0.1.6-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ZhXiQi/botmux-plugin-wechat
+      PREVIOUS_TAG: v0.1.5
+      RELEASE_TAG: v0.1.6
+      RELEASE_COMMIT: eadc7913fb5e0cc3cf0694ea08b7b06749b13107
+      RELEASE_ASSET: zhxiqi-botmux-plugin-wechat-0.1.6.tgz
+      RELEASE_ASSET_SHA256: 73649fee5df3e32ead32450f35a18ca71982847fd603fd99db2843a8ecd2663f
+    steps:
+      - name: Pack and verify the tagged source
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          source_dir="$RUNNER_TEMP/tag-source"
+          output_dir="$RUNNER_TEMP/release"
+          mkdir -p "$source_dir" "$output_dir"
+          git -C "$source_dir" init --quiet
+          git -C "$source_dir" fetch --no-tags --depth=1 \
+            "https://github.com/$GH_REPO.git" "refs/tags/$RELEASE_TAG"
+          test "$(git -C "$source_dir" rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_COMMIT"
+          git -C "$source_dir" archive "$RELEASE_COMMIT" | tar -x -C "$source_dir"
+          cd "$source_dir"
+          npm pack --offline --ignore-scripts --json --pack-destination "$output_dir" > "$output_dir/pack.json"
+          python3 - "$output_dir" <<'PY'
+          import base64, hashlib, json, os, sys, tarfile
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          item, = json.loads((out / "pack.json").read_text())
+          name = os.environ["RELEASE_ASSET"]
+          version = os.environ["RELEASE_TAG"].removeprefix("v")
+          assert (item["name"], item["version"], item["filename"]) == ("@zhxiqi/botmux-plugin-wechat", version, name)
+          for path in ("package.json", "dist/package.json"):
+              assert json.loads(Path(path).read_text())["version"] == version
+          archive = out / name
+          payload = archive.read_bytes()
+          assert hashlib.sha256(payload).hexdigest() == os.environ["RELEASE_ASSET_SHA256"]
+          sri = "sha512-" + base64.b64encode(hashlib.sha512(payload).digest()).decode("ascii")
+          assert sri == item["integrity"]
+          expected = {"README.md", "LICENSE", "package.json"} | {
+              path.as_posix() for path in Path("dist").rglob("*") if path.is_file()
+          }
+          with tarfile.open(archive, "r:gz") as tgz:
+              entries = tgz.getmembers()
+              assert len(entries) == len(expected) == 14
+              assert {entry.name for entry in entries} == {"package/" + path for path in expected}
+              for entry in entries:
+                  assert entry.isfile()
+                  assert tgz.extractfile(entry).read() == Path(entry.name.removeprefix("package/")).read_bytes()
+          (out / (name + ".sha512")).write_text(sri + "\n")
+          PY
+      - name: Verify uploaded assets and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+        run: |
+          set -euo pipefail
+          output_dir="$RUNNER_TEMP/release"
+          readback_dir="$RUNNER_TEMP/release-readback"
+          mkdir -p "$readback_dir"
+          test "$(gh release view --repo "$GH_REPO" --json tagName --jq .tagName)" = "$PREVIOUS_TAG"
+          cat > "$output_dir/notes.md" <<'NOTES'
+          ## What's changed
+
+          - Rescanning an expired binding renews it in place when iLink returns the same binding ID. When iLink assigns a new ID to the same explicitly identified WeChat user and there are no pending or held jobs, the plugin keeps the Bot association and replaces the old local binding without an archive.
+          - Interrupted replacements resume from durable state. The service checks both configurations and the old queue again before removing the old binding and its cached attachments. Unrelated accounts can continue polling and delivering replies during cleanup.
+          - Accept an unambiguous iLink `message_id` send receipt when status codes are absent. HTTP success alone is not an acknowledgment, and this does not guarantee exactly-once delivery.
+          - Preserve audio when WeChat supplies both a transcript and voice media, and identify SILK V3 from the decrypted audio header.
+
+          **Upgrades:** Follow the [migration and rollback instructions](https://github.com/ZhXiQi/botmux-plugin-wechat/blob/v0.1.6/README.md#upgrading-from-or-rolling-back-to-v012) when upgrading from or reverting to v0.1.2. Do not downgrade while a binding replacement is in progress.
+
+          **Validation:** 92/92 automated tests passed on both Node.js 22 and Bun 1.4.4, including interruption, restart, and cleanup faults. These injected faults do not establish real-device crash behavior, send-side `-14` handling, or exactly-once delivery.
+          NOTES
+          gh release create "$RELEASE_TAG" --repo "$GH_REPO" --verify-tag \
+            --draft --title "$RELEASE_TAG" --notes-file "$output_dir/notes.md" \
+            "$output_dir/$RELEASE_ASSET" "$output_dir/$RELEASE_ASSET.sha512"
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir "$readback_dir" \
+            --pattern "$RELEASE_ASSET" --pattern "$RELEASE_ASSET.sha512"
+          cmp "$output_dir/$RELEASE_ASSET" "$readback_dir/$RELEASE_ASSET"
+          cmp "$output_dir/$RELEASE_ASSET.sha512" "$readback_dir/$RELEASE_ASSET.sha512"
+          test "$(gh release view --repo "$GH_REPO" --json tagName --jq .tagName)" = "$PREVIOUS_TAG"
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets
